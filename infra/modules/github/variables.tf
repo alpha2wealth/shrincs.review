@@ -19,11 +19,10 @@ variable "orchestrator_app_id" {
   type        = number
 }
 
-variable "merge_train_bypass_app_id" {
-  description = "Optional numeric GitHub App ID (shrincs-review-queue or shrincs-review-train) authorized as a live merge-train bypass actor on Ruleset M (ADR 5098 / SEC-23)."
-  type        = number
-  default     = null
-  nullable    = true
+variable "merge_train_bypass_app_ids" {
+  description = "Numeric GitHub App IDs (shrincs-review-queue and/or shrincs-review-train) that bypass Ruleset M for the live merge train (ADR 5098 / SEC-23). Empty: the Admin role is the only bypass."
+  type        = list(number)
+  default     = []
 }
 
 variable "required_check" {

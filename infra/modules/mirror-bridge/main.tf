@@ -598,3 +598,22 @@ resource "aws_cloudwatch_event_rule" "mirror_reconciler" {
   state               = var.enabled ? "ENABLED" : "DISABLED"
   tags                = var.tags
 }
+
+resource "aws_cloudwatch_event_target" "mirror_reconciler" {
+  rule = aws_cloudwatch_event_rule.mirror_reconciler.name
+  arn  = aws_lambda_function.mirror_sync.arn
+  input = jsonencode({
+    source          = "eventbridge.15m"
+    action          = "reconcile"
+    maxNewPerRun    = 0
+    maxNewPerMirror = 0
+  })
+}
+
+resource "aws_lambda_permission" "mirror_reconciler" {
+  statement_id  = "AllowEventBridgeMirrorReconciler"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.mirror_sync.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.mirror_reconciler.arn
+}

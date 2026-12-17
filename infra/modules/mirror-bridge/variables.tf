@@ -97,28 +97,44 @@ variable "lambda_log_retention_days" {
   description = "Retention in days for mirror-bridge Lambda CloudWatch log groups."
 }
 
+variable "broker_reserved_concurrency" {
+  description = "Dedicated reserved concurrency for each single-caller mirror broker so unreserved bursts cannot starve mirror token minting."
+  type        = number
+  default     = 5
+  validation {
+    condition     = var.broker_reserved_concurrency >= 1
+    error_message = "broker_reserved_concurrency must be at least 1."
+  }
+}
+
 variable "webhook_reserved_concurrency" {
+  description = "Reserved concurrency cap for the public mirror-webhook Function URL so webhook floods cannot exhaust the account's unreserved pool."
   type        = number
   default     = 10
-  description = "Reserved concurrent executions for the public mirror-webhook Function URL Lambda."
+  validation {
+    condition     = var.webhook_reserved_concurrency >= 1
+    error_message = "webhook_reserved_concurrency must be at least 1."
+  }
 }
 
 variable "translator_reserved_concurrency" {
+  description = "Reserved concurrency cap for the SQS-driven mirror-feedback-translator Lambda."
   type        = number
   default     = 5
-  description = "Reserved concurrent executions for mirror-feedback-translator."
+  validation {
+    condition     = var.translator_reserved_concurrency >= 1
+    error_message = "translator_reserved_concurrency must be at least 1."
+  }
 }
 
 variable "sync_reserved_concurrency" {
+  description = "Reserved concurrency for the 4 GiB single-writer mirror-sync Lambda."
   type        = number
   default     = 1
-  description = "Reserved concurrent executions for mirror-sync (serialized single writer)."
-}
-
-variable "broker_reserved_concurrency" {
-  type        = number
-  default     = 5
-  description = "Reserved concurrent executions for each single-caller mirror token broker."
+  validation {
+    condition     = var.sync_reserved_concurrency >= 1
+    error_message = "sync_reserved_concurrency must be at least 1."
+  }
 }
 
 variable "tags" {

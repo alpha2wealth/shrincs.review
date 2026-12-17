@@ -439,9 +439,9 @@ variable "enable_artifacts_waf" {
   default     = true
 }
 
-variable "github_main_bypass_app_id" {
-  description = "Optional explicit numeric GitHub App ID for the Ruleset M bypass actor (defaults to the live merge-train App when enable_merge_train && merge_train_mode == \"live\", SEC-23)."
-  type        = number
+variable "github_main_bypass_app_ids" {
+  description = "GitHub App IDs that bypass Ruleset M. Null: only the live merge-train App. On 2026-12-17 the live ruleset had two, 6189320 (shrincs-review-queue) and 6223702 (shrincs-review-train): an apply with null removes the other one (SEC-23)."
+  type        = list(number)
   default     = null
   nullable    = true
 }

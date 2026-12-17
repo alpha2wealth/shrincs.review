@@ -141,6 +141,7 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(resources(mb, "aws_lambda_permission").map((r) => r.name).sort()).toEqual([
       "broker_mirror_sync_caller",
       "broker_mirror_translator_caller",
+      "mirror_reconciler", // EventBridge, pinned to the 15-minute rule
       "mirror_webhook_url",
       "mirror_webhook_url_invoke",
     ]);
@@ -160,10 +161,10 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(orch).toMatch(/scheduler\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
   });
 
-  it("hygiene and brokers reserve concurrency by default; GitHub rulesets enforce last-push approval and refs/tags/* (SEC-19, SEC-23)", () => {
+  it("brokers reserve concurrency by default and hygiene is not capped below its peak; GitHub rulesets enforce last-push approval and refs/tags/* (SEC-19, SEC-23)", () => {
     const gabVars = tf.find((t) => t.path === "modules/github-app-broker/variables.tf")?.code ?? "";
-    expect(gabVars).toMatch(/variable "hygiene_reserved_concurrency"[\s\S]*?default\s*=\s*40\b/);
-    expect(gabVars).toMatch(/variable "broker_reserved_concurrency"[\s\S]*?default\s*=\s*10\b/);
+    expect(gabVars).toMatch(/variable "hygiene_reserved_concurrency"[\s\S]*?default\s*=\s*-1\b/);
+    expect(gabVars).toMatch(/variable "broker_reserved_concurrency"[\s\S]*?default\s*=\s*2\b/);
     const gh = tf.find((t) => t.path === "modules/github/main.tf")?.code ?? "";
     const mainRuleset = resources(gh, "github_repository_ruleset").find((r) => r.name === "main")?.body ?? "";
     expect(mainRuleset).toMatch(/require_last_push_approval\s*=\s*true\b/);

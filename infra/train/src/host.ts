@@ -2,9 +2,9 @@
 // Configuration is /etc/shrincs/train.env (infra/train-host/README.md). GitHub tokens come from broker-train, the
 // merge-group verdict from hygiene, the checks from the checker over a Unix socket (it has no network). State goes to
 // DynamoDB: a single-writer lock, per-PR states and the cycle history the status API reads.
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -57,6 +57,8 @@ export const hostConfig = Config.all({
   hygieneFunctionName: Config.NonEmptyString("HYGIENE_FUNCTION_NAME"),
   mirrorDir: Config.NonEmptyString("MIRROR_DIR"),
   workDir: Config.NonEmptyString("WORK_DIR"),
+  stagingDir: Config.option(Config.NonEmptyString("STAGING_DIR")),
+  contextDir: Config.option(Config.NonEmptyString("CONTEXT_DIR")),
   checkerSocket: Config.NonEmptyString("CHECKER_SOCKET"),
   defaultBranch: Config.NonEmptyString("DEFAULT_BRANCH").pipe(Config.withDefault("main")),
   maxBatch: Config.schema(PositiveIntFromString, "MAX_BATCH").pipe(Config.withDefault(100)),
@@ -97,6 +99,9 @@ const CheckerErrorPayload = Schema.Struct({ error: Schema.String });
 const decodeCheckOutcome = Schema.decodeUnknownEffect(Schema.fromJsonString(CheckOutcome));
 const decodeCheckerError = Schema.decodeUnknownOption(Schema.fromJsonString(CheckerErrorPayload));
 
+/** Above the largest real answer: two 512 Ki-character tails (checks.ts), each character at most 6 bytes as JSON. */
+export const MAX_CHECKER_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 /** One request to the checker over its socket: a JSON line out, a JSON line back. */
 export const askChecker = Effect.fn("TrainHost.askChecker")(function* (
   socket: string,
@@ -106,6 +111,7 @@ export const askChecker = Effect.fn("TrainHost.askChecker")(function* (
   const line = yield* Effect.callback<string, CheckerSocketError>((resume) => {
     const c = createConnection(socket);
     let buf = "";
+    let bufBytes = 0;
     let settled = false;
     const finish = (eff: Effect.Effect<string, CheckerSocketError>) => {
       if (settled) return;
@@ -114,6 +120,12 @@ export const askChecker = Effect.fn("TrainHost.askChecker")(function* (
     };
     c.on("connect", () => c.write(`${JSON.stringify(req)}\n`));
     c.on("data", (d) => {
+      bufBytes += d.length;
+      if (bufBytes > MAX_CHECKER_RESPONSE_BYTES) {
+        c.destroy();
+        finish(Effect.fail(new CheckerSocketError({ message: "checker: response exceeded maximum size" })));
+        return;
+      }
       buf += d.toString("utf8");
       const nl = buf.indexOf("\n");
       if (nl < 0) return;
@@ -169,8 +181,16 @@ export const hygieneVerdictLayer = (fn: string, repo: string) =>
         prs: ReadonlyArray<{ readonly number: number; readonly head_sha: string }>,
         batchId: string,
       ) {
+        const deduped: { readonly number: number; readonly head_sha: string }[] = [];
+        const seen = new Set<string>();
+        for (const p of prs) {
+          const k = `${p.number}:${p.head_sha}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          deduped.push(p);
+        }
         const chunks: ReadonlyArray<{ readonly number: number; readonly head_sha: string }>[] = [];
-        for (let i = 0; i < prs.length; i += 10) chunks.push(prs.slice(i, i + 10));
+        for (let i = 0; i < deduped.length; i += 10) chunks.push(deduped.slice(i, i + 10));
 
         const chunkResults = yield* Effect.forEach(
           chunks.map((chunk, i) => [chunk, i] as const),
@@ -299,8 +319,37 @@ export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
   );
 });
 
+/**
+ * Stage `implementer-context.json` in the private `0700` staging directory (`O_CREAT|O_EXCL`), set group to the
+ * read-only context directory's group (`shrincs-work`) with mode `0640`, and atomically `renameSync` into place.
+ * Even if a symlink somehow existed at `contextFile`, POSIX `rename` replaces it rather than following it (SEC-03).
+ */
+export function writeContextFileAtomic(stagingDir: string, contextFile: string, text: string): void {
+  const contextDir = dirname(contextFile);
+  mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+  mkdirSync(contextDir, { recursive: true, mode: 0o750 });
+  const tmp = join(
+    stagingDir,
+    `implementer-context.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 10)}.tmp`,
+  );
+  try {
+    writeFileSync(tmp, text, { mode: 0o600, flag: "wx" });
+    const contextGid = statSync(contextDir).gid;
+    const myGid = process.getgid?.();
+    if (myGid !== undefined && contextGid !== myGid) {
+      chownSync(tmp, -1, contextGid);
+    }
+    chmodSync(tmp, 0o640);
+    renameSync(tmp, contextFile);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 const fetchContextIndex = Effect.fn("TrainHost.fetchContextIndex")(function* (
   taskApiBase: string,
+  stagingDir: string,
   contextFile: string,
   proxy: Option.Option<string>,
 ) {
@@ -312,8 +361,7 @@ const fetchContextIndex = Effect.fn("TrainHost.fetchContextIndex")(function* (
       } as RequestInit);
       if (!r.ok) throw new Error(String(r.status));
       const text = await r.text();
-      writeFileSync(contextFile, text);
-      chmodSync(contextFile, 0o640);
+      writeContextFileAtomic(stagingDir, contextFile, text);
       return contextFile as string | null;
     },
     catch: (cause) => cause,
@@ -774,12 +822,50 @@ export const backoffPassFailures = <E, R>(
     ),
   );
 
+/** Hard bound on `StatusBook.prs` entries retained in memory across long-lived daemon runs. */
+export const MAX_BOOK_PRS = 20_000;
+const STATUS_BOOK_FINAL_TTL_MS = 24 * 3600_000;
+
+/**
+ * Bound `StatusBook.prs` by removing expired final states (>24 h), open-PR entries no longer in `activePrs`,
+ * and oldest entries beyond `maxEntries`.
+ */
+export function pruneStatusBook(
+  book: StatusBook,
+  activePrs: ReadonlySet<number>,
+  nowMs: number,
+  maxEntries = MAX_BOOK_PRS,
+): number {
+  let removed = 0;
+  for (const [num, entry] of book.prs) {
+    if (entry.state === "eligible" || entry.state === "skipped") {
+      if (!activePrs.has(num)) {
+        book.prs.delete(num);
+        removed++;
+      }
+    } else if (nowMs - Date.parse(entry.at) >= STATUS_BOOK_FINAL_TTL_MS) {
+      book.prs.delete(num);
+      removed++;
+    }
+  }
+  if (book.prs.size > maxEntries) {
+    for (const num of book.prs.keys()) {
+      book.prs.delete(num);
+      removed++;
+      if (book.prs.size <= maxEntries) break;
+    }
+  }
+  return removed;
+}
+
 export const runDaemon = (env: Record<string, string | undefined> = process.env) =>
   Effect.gen(function* () {
     const cfg = yield* readHostConfig(env);
     const [owner, name] = cfg.contentRepo.split("/") as [string, string];
     const book = new StatusBook();
-    const contextFile = join(cfg.workDir, "implementer-context.json");
+    const stagingDir = Option.getOrElse(cfg.stagingDir, () => join(cfg.workDir, "..", "staging"));
+    const contextDir = Option.getOrElse(cfg.contextDir, () => join(cfg.workDir, "..", "context"));
+    const contextFile = join(contextDir, "implementer-context.json");
     const deps = join(cfg.workDir, "..", "deps");
 
     const awsLayer = TrainAws.layer({ region: cfg.awsRegion, env });
@@ -833,11 +919,17 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
                   Effect.provideService(TrainGit.Service, git),
                 );
                 const tree = join(cfg.workDir, "batch-current");
+                // Private to the daemon: the checker reads batch-current only.
+                const baseDir = join(stagingDir, "base");
                 const manifests = yield* manifestPaths(batch.tip).pipe(
                   Effect.provideService(TrainGit.Service, git),
                 );
-                yield* materializeIncremental(cfg.mirrorDir, batch.tip, tree, d, manifests, env);
-                const ctx = yield* fetchContextIndex(cfg.taskApiBase, contextFile, cfg.httpsProxy);
+                yield* materializeIncremental(cfg.mirrorDir, batch.tip, tree, d, manifests, env, {
+                  stagingRoot: stagingDir,
+                  baseDir,
+                  baseSha: batch.base,
+                });
+                const ctx = yield* fetchContextIndex(cfg.taskApiBase, stagingDir, contextFile, cfg.httpsProxy);
                 return yield* askChecker(cfg.checkerSocket, { tree, context: ctx });
               }),
             ).pipe(
@@ -924,12 +1016,16 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
               });
 
               const finishedMs = yield* Clock.currentTimeMillis;
-              for (const [num, v] of yield* train.verdicts()) {
+              const liveVerdicts = yield* train.verdicts();
+              const activePrs = new Set<number>();
+              for (const [num, v] of liveVerdicts) {
+                activePrs.add(num);
                 const prev = book.prs.get(num);
                 if (!prev || prev.state === "eligible" || prev.state === "skipped") {
                   book.set(num, v.ok ? { state: "eligible", head: v.headOid } : { state: "skipped", reason: v.skip }, finishedMs);
                 }
               }
+              pruneStatusBook(book, activePrs, finishedMs);
               return { r, eligible, skips, finishedMs, graphqlRemaining: ghStats.lastRate?.remaining };
             }),
           );

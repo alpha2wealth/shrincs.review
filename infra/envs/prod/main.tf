@@ -350,10 +350,10 @@ module "github" {
   content_repo        = var.content_repo
   bot_app_id          = var.bot_app_id
   orchestrator_app_id = var.orchestrator_app_id
-  merge_train_bypass_app_id = var.github_main_bypass_app_id != null ? var.github_main_bypass_app_id : (
+  merge_train_bypass_app_ids = var.github_main_bypass_app_ids != null ? var.github_main_bypass_app_ids : (
     var.enable_merge_train && var.merge_train_mode == "live"
-    ? tonumber(var.merge_train_app == "queue" ? var.queue_app_id : var.train_app_id)
-    : null
+    ? [tonumber(var.merge_train_app == "queue" ? var.queue_app_id : var.train_app_id)]
+    : []
   )
 
   # Keep the native check even for targeted ruleset applies. A follow-up must

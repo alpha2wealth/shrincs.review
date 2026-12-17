@@ -1,5 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Cause from "effect/Cause";
@@ -16,7 +16,7 @@ import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { AwsConditionalCheckFailed, AwsRequestError, timeoutFor, TrainAws } from "../src/aws.ts";
-import { checkRequest } from "../src/checker-main.ts";
+import { checkRequest, MAX_CHECKER_REQUEST_BYTES, serve } from "../src/checker-main.ts";
 import { TrainDynamoState } from "../src/dynamo-state.ts";
 import {
   askChecker,
@@ -26,13 +26,17 @@ import {
   hygieneVerdictLayer,
   LOCK_RENEW_EVERY,
   LockLost,
+  MAX_CHECKER_RESPONSE_BYTES,
   MAX_RECEIVES,
   MAX_STALE_RECEIVES,
   prsFromEvents,
+  pruneStatusBook,
   readHostConfig,
   STALE_MARGIN_MS,
   withLockHeartbeat,
+  writeContextFileAtomic,
 } from "../src/host.ts";
+import { StatusBook } from "../src/publish.ts";
 import { CAUSE_SUMMARY_MAX, causeSummary, flatJsonLogger } from "../src/log.ts";
 import { GitHubGraphQLError } from "../src/github.ts";
 import { Train, TrainStateError, VerdictProvider } from "../src/train.ts";
@@ -252,24 +256,75 @@ describe("host helpers (ADR 5098)", () => {
     });
   });
 
-  it("checker accepts only WORK_DIR/batch-<sha12> trees and its own context file", () => {
+  it("checker accepts only WORK_DIR/batch-<sha12> real directories and CONTEXT_DIR/implementer-context.json (SEC-03)", () => {
     const work = join(dir, "work");
+    const contextDir = join(dir, "context");
     mkdirSync(join(work, "batch-0123456789ab"), { recursive: true });
+    mkdirSync(contextDir, { recursive: true });
     mkdirSync(join(work, "batch-current"), { recursive: true });
-    const ok = checkRequest(JSON.stringify({ tree: join(work, "batch-0123456789ab"), context: join(work, "implementer-context.json") }), work);
-    const okCurrent = checkRequest(JSON.stringify({ tree: join(work, "batch-current"), context: join(work, "implementer-context.json") }), work);
+    const ok = checkRequest(
+      JSON.stringify({ tree: join(work, "batch-0123456789ab"), context: join(contextDir, "implementer-context.json") }),
+      work,
+      contextDir,
+    );
+    const okCurrent = checkRequest(
+      JSON.stringify({ tree: join(work, "batch-current"), context: join(contextDir, "implementer-context.json") }),
+      work,
+      contextDir,
+    );
     expect(Result.isSuccess(okCurrent)).toBe(true);
     expect(Result.isSuccess(ok)).toBe(true);
     if (Result.isSuccess(ok)) {
-      expect(ok.success).toMatchObject({ context: join(work, "implementer-context.json") });
+      expect(ok.success).toMatchObject({ context: join(contextDir, "implementer-context.json") });
     }
-    for (const bad of [{ tree: "/etc" }, { tree: join(work, "../work/batch-0123456789ab/..") }, { tree: join(work, "batch-x") }, { tree: join(work, "batch-0123456789ab"), context: "/etc/shadow" }]) {
-      const res = checkRequest(JSON.stringify(bad), work);
+    // Default contextDir resolves to sibling `../context`.
+    const okDefault = checkRequest(
+      JSON.stringify({ tree: join(work, "batch-0123456789ab"), context: join(contextDir, "implementer-context.json") }),
+      work,
+    );
+    expect(Result.isSuccess(okDefault)).toBe(true);
+
+    // Symlink at WORK_DIR/batch-<sha12> is rejected.
+    const symlinkTarget = join(dir, "real-target");
+    mkdirSync(symlinkTarget, { recursive: true });
+    symlinkSync(symlinkTarget, join(work, "batch-fedcba987654"));
+    const symRes = checkRequest(JSON.stringify({ tree: join(work, "batch-fedcba987654"), context: null }), work, contextDir);
+    expect(Result.isFailure(symRes)).toBe(true);
+
+    for (const bad of [
+      { tree: "/etc" },
+      { tree: join(work, "../work/batch-0123456789ab/..") },
+      { tree: join(work, "batch-x") },
+      { tree: join(work, "batch-0123456789ab"), context: "/etc/shadow" },
+      // Context in WORK_DIR is no longer accepted: must live in read-only CONTEXT_DIR.
+      { tree: join(work, "batch-0123456789ab"), context: join(work, "implementer-context.json") },
+    ]) {
+      const res = checkRequest(JSON.stringify(bad), work, contextDir);
       expect(Result.isFailure(res), JSON.stringify(bad)).toBe(true);
     }
   });
 
-  it("talks to the checker over a Unix socket, one JSON line each way, and fails fast on EOF or error JSON", async () => {
+  it("writeContextFileAtomic stages in 0700 stagingDir, sets 0640, and replaces symlinks without following them (SEC-03)", () => {
+    const staging = join(dir, "ctx-staging");
+    const contextDir = join(dir, "ctx-ro");
+    const contextFile = join(contextDir, "implementer-context.json");
+    const victim = join(dir, "victim.txt");
+    mkdirSync(contextDir, { recursive: true });
+    writeFileSync(victim, "ORIGINAL", { mode: 0o600 });
+    symlinkSync(victim, contextFile);
+
+    writeContextFileAtomic(staging, contextFile, "{\"ok\":true}");
+
+    expect(lstatSync(contextFile).isSymbolicLink()).toBe(false);
+    expect(readFileSync(contextFile, "utf8")).toBe("{\"ok\":true}");
+    expect(statSync(contextFile).mode & 0o777).toBe(0o640);
+    expect(statSync(staging).mode & 0o777).toBe(0o700);
+    // Victim was neither clobbered nor chmodded.
+    expect(readFileSync(victim, "utf8")).toBe("ORIGINAL");
+    expect(statSync(victim).mode & 0o777).toBe(0o600);
+  });
+
+  it("talks to the checker over a Unix socket, caps response/request buffers, and fails fast on EOF, error JSON, or overflow", async () => {
     const sock = join(dir, "c.sock");
     const server = createServer((c) => c.on("data", () => c.end(JSON.stringify({ ok: true, steps: [{ name: "validate", ok: true, code: 0, ms: 1, tail: "" }] }) + "\n")));
     await new Promise<void>((r) => server.listen(sock, r));
@@ -291,6 +346,67 @@ describe("host helpers (ADR 5098)", () => {
     expect(Exit.isFailure(errExit)).toBe(true);
     if (Exit.isFailure(errExit)) expect(String(errExit.cause)).toMatch(/busy/);
     errServer.close();
+
+    // Response exceeding MAX_CHECKER_RESPONSE_BYTES destroys the socket and fails.
+    const bigSock = join(dir, "big.sock");
+    const bigServer = createServer((c) => {
+      c.on("error", () => {});
+      c.on("data", () => {
+        c.write("x".repeat(MAX_CHECKER_RESPONSE_BYTES + 1024));
+      });
+    });
+    await new Promise<void>((r) => bigServer.listen(bigSock, r));
+    const bigExit = await Effect.runPromiseExit(askChecker(bigSock, { tree: "t", context: null }, 5_000));
+    expect(Exit.isFailure(bigExit)).toBe(true);
+    if (Exit.isFailure(bigExit)) expect(String(bigExit.cause)).toMatch(/exceeded maximum size/);
+    bigServer.close();
+
+    // Checker server destroys client socket when request exceeds MAX_CHECKER_REQUEST_BYTES (64 KiB).
+    const srvSock = join(dir, "srv-cap.sock");
+    const work = join(dir, "work-cap");
+    mkdirSync(work, { recursive: true });
+    const srv = serve(srvSock, work, {});
+    await new Promise<void>((r) => srv.once("listening", r));
+    const closed = await new Promise<boolean>((resolveClose) => {
+      const client = createConnection(srvSock);
+      let gotData = false;
+      client.on("data", () => {
+        gotData = true;
+      });
+      client.on("error", () => {});
+      client.on("close", () => resolveClose(!gotData));
+      client.on("connect", () => {
+        client.write("a".repeat(MAX_CHECKER_REQUEST_BYTES + 1024));
+      });
+    });
+    expect(closed).toBe(true);
+    srv.close();
+  });
+
+  it("train-host install.sh, systemd unit, and train.nft enforce SEC-03 and SEC-04 isolation invariants", () => {
+    const trainHost = join(import.meta.dirname, "../../train-host");
+    const installSh = readFileSync(join(trainHost, "install.sh"), "utf8");
+    const checkerUnit = readFileSync(join(trainHost, "systemd/shrincs-train-checker.service"), "utf8");
+    const nft = readFileSync(join(trainHost, "train.nft"), "utf8");
+
+    // SEC-03: private 0700 staging, 0750 work (not 2770), 0750 read-only context.
+    expect(installSh).toMatch(/install -d -o "\$TRAIN_USER" -g "\$TRAIN_USER" -m 0700 "\$DATA_DIR\/staging"/);
+    expect(installSh).toMatch(/install -d -o "\$TRAIN_USER" -g "\$WORK_GROUP" -m 0750 "\$DATA_DIR\/work"/);
+    expect(installSh).toMatch(/install -d -o "\$TRAIN_USER" -g "\$WORK_GROUP" -m 0750 "\$DATA_DIR\/context"/);
+    expect(installSh).not.toMatch(/2770 "\$DATA_DIR\/work"/);
+
+    // SEC-03 + SEC-04 in checker systemd unit.
+    expect(checkerUnit).toMatch(/^PrivateNetwork=yes$/m);
+    expect(checkerUnit).toMatch(/^Environment=CONTEXT_DIR=\/var\/lib\/shrincs-train\/context$/m);
+    expect(checkerUnit).toMatch(/^ReadOnlyPaths=[^\n]*\/var\/lib\/shrincs-train\/context/m);
+    expect(checkerUnit).toMatch(/^InaccessiblePaths=[^\n]*\/var\/lib\/shrincs-train\/staging/m);
+    expect(checkerUnit).not.toMatch(/^ReadWritePaths=[^\n]*\/var\/lib\/shrincs-train\/(staging|context)/m);
+
+    // SEC-04: nftables rejects loopback port 53 (systemd-resolved) for shrincs-validate before non-lo rule.
+    const dnsRule = /meta skuid "shrincs-validate" oifname "lo" meta l4proto \{ udp, tcp \} th dport 53 counter reject/;
+    const nonLoRule = /meta skuid "shrincs-validate" oifname != "lo" counter reject/;
+    expect(nft).toMatch(dnsRule);
+    expect(nft.search(dnsRule)).toBeLessThan(nft.search(nonLoRule));
   });
 
   describe("draining the events queue", () => {
@@ -412,5 +528,54 @@ describe("host helpers (ADR 5098)", () => {
       expect(Exit.isFailure(r.exit)).toBe(true);
       expect(r.deletes).toEqual([]);
     });
+  });
+
+  it("hygieneVerdictLayer deduplicates repeated (number, head_sha) entries before invoking hygiene", async () => {
+    const sent: number[][] = [];
+    const awsLayer = TrainAws.testLayer({
+      invoke: (_fn, payload) =>
+        Effect.sync(() => {
+          const req = payload as { train: { prs: { number: number }[] } };
+          const nums = req.train.prs.map((p) => p.number);
+          sent.push(nums);
+          return { verdicts: nums.map((n) => ({ number: n, conclusion: "success", reasons: ["ok"] })) } as never;
+        }),
+    });
+    const sha = "a".repeat(40);
+    const v = await Effect.runPromise(
+      Effect.gen(function* () {
+        const provider = yield* VerdictProvider;
+        return yield* provider.evaluate(
+          [
+            { number: 1, head_sha: sha },
+            { number: 2, head_sha: sha },
+            { number: 1, head_sha: sha },
+          ],
+          "train-dedup",
+        );
+      }).pipe(Effect.provide(hygieneVerdictLayer("h", "o/r").pipe(Layer.provide(awsLayer)))),
+    );
+    expect(sent).toEqual([[1, 2]]);
+    expect(v.size).toBe(2);
+  });
+
+  it("pruneStatusBook drops closed open-PR entries, expired final states, and entries above maxEntries", () => {
+    const book = new StatusBook();
+    const now = Date.parse("2026-12-17T12:00:00Z");
+    const dayMs = 24 * 3600_000;
+    book.set(1, { state: "eligible", head: "a".repeat(40) }, now - 1000);
+    book.set(2, { state: "skipped", reason: "gate-pending" }, now - 1000);
+    book.set(3, { state: "eligible", head: "b".repeat(40) }, now - 1000); // closed externally
+    book.set(4, { state: "merged", tip: "c".repeat(40) }, now - dayMs - 1); // expired (>24h)
+    book.set(5, { state: "dropped", reason: "conflict" }, now - 1000); // fresh final state
+
+    const removed = pruneStatusBook(book, new Set([1, 2]), now);
+    expect(removed).toBe(2);
+    expect([...book.prs.keys()].sort((a, b) => a - b)).toEqual([1, 2, 5]);
+
+    // Hard cap evicts oldest entries when exceeded
+    const capped = pruneStatusBook(book, new Set([1, 2]), now, 2);
+    expect(capped).toBe(1);
+    expect([...book.prs.keys()]).toEqual([2, 5]);
   });
 });

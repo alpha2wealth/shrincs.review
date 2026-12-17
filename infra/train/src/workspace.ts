@@ -3,12 +3,30 @@
 // manifests, installed once per change with `bun install --frozen-lockfile --ignore-scripts`, as ci.yml installs.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  chownSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { TrainGit } from "./git.ts";
+import { parseRawZ } from "./scope.ts";
 
 export class WorkspaceError extends Schema.TaggedError<WorkspaceError>()(
   "TrainWorkspace.Error",
@@ -122,8 +140,24 @@ const extractArchive = Effect.fn("TrainWorkspace.extractArchive")(function* (
   paths?: readonly string[],
 ) {
   return yield* Effect.callback<void, WorkspaceError>((resume) => {
-    const childEnv = env as Record<string, string>;
-    const gitArgs = ["-C", mirrorDir, "archive", "--format=tar", tip, ...(paths && paths.length > 0 ? ["--", ...paths] : [])];
+    const childEnv = {
+      ...env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    } as Record<string, string>;
+    const gitArgs = [
+      "-C",
+      mirrorDir,
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      "archive",
+      "--format=tar",
+      tip,
+      ...(paths && paths.length > 0 ? ["--", ...paths] : []),
+    ];
     const git = spawn("git", gitArgs, { env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
     const tar = spawn("tar", ["-x", "-f", "-", "--no-same-owner", "--no-same-permissions"], {
       cwd: dir,
@@ -150,7 +184,10 @@ const extractArchive = Effect.fn("TrainWorkspace.extractArchive")(function* (
     tar.on("error", spawnFailed("tar"));
     // A tar that exits early breaks the pipe; its exit code below says why. Without the destroy, git's unread output keeps
     // its `close` event from ever firing.
+    let stopped = false;
     const stopGit = () => {
+      // Still running: whatever git exits with from here on is the broken pipe, not a failure of its own.
+      if (git.exitCode === null && git.signalCode === null) stopped = true;
       git.stdout.destroy();
       git.kill("SIGKILL");
     };
@@ -164,8 +201,8 @@ const extractArchive = Effect.fn("TrainWorkspace.extractArchive")(function* (
     const settle = () => {
       if (gitExit === undefined || tarExit === undefined) return;
       if (gitExit === "0" && tarExit === "0") return resume(Effect.void);
-      // When tar fails first, git is only killed by the broken pipe: report tar.
-      const tarFirst = tarExit !== "0" && (gitExit === "0" || gitExit === "SIGKILL" || gitExit === "SIGPIPE");
+      // When tar fails first, git only dies of the broken pipe (by signal, or with exit 128 and "Broken pipe"): report tar.
+      const tarFirst = tarExit !== "0" && (stopped || gitExit === "0");
       const detail = tarFirst ? `tar exited ${tarExit}: ${tarErr.trim().slice(-500)}` : `git archive exited ${gitExit}: ${gitErr.trim().slice(-500)}`;
       resume(Effect.fail(new WorkspaceError({ operation: tarFirst ? "tar" : "git-archive", detail })));
     };
@@ -182,7 +219,133 @@ const extractArchive = Effect.fn("TrainWorkspace.extractArchive")(function* (
   });
 });
 
-/** Extract `tip` into `dir` and link every node_modules the deps install produced. */
+/** What a crashed or killed run can leave in the staging directory. */
+const STAGING_LEFTOVER = /^(?:\.stage-|\.old-|implementer-context\.)/;
+
+/** Best effort: the daemon is the only writer and materializes one tree at a time, so whatever is there is stale. */
+function sweepStaging(stagingRoot: string): void {
+  for (const name of readdirSync(stagingRoot)) {
+    if (!STAGING_LEFTOVER.test(name)) continue;
+    try {
+      rmSync(join(stagingRoot, name), { recursive: true, force: true });
+    } catch {
+      // Tried again at the next full materialize.
+    }
+  }
+}
+
+/**
+ * Replace `dir` with `staged`. The old tree is moved aside first and then deleted best-effort: it can hold files of the
+ * checker's user (Vitest's caches in `node_modules/`), and one the daemon may not delete must never stop the train.
+ */
+function publishTree(staged: string, dir: string, stageBase: string): void {
+  const aside = existsSync(dir) ? mkdtempSync(join(stageBase, ".old-")) : undefined;
+  if (aside) renameSync(dir, join(aside, "tree"));
+  renameSync(staged, dir);
+  if (!aside) return;
+  try {
+    rmSync(aside, { recursive: true, force: true });
+  } catch {
+    // Swept at the next full materialize.
+  }
+}
+
+/**
+ * Whether `dir` has the published layout (`0750`, a real directory). A tree an older release left behind is writable by
+ * the checker's group throughout; updating it in place would keep it that way, so it is rebuilt instead.
+ */
+function hasPublishedMode(dir: string): boolean {
+  const st = lstatSync(dir, { throwIfNoEntry: false });
+  return st !== undefined && st.isDirectory() && (st.mode & 0o777) === 0o750;
+}
+
+/**
+ * Link every `node_modules` the deps install produced into `staged`, and set the modes and group the checker gets:
+ * `0750` on the root, `0770` on the root `node_modules` only.
+ */
+const linkNodeModules = Effect.fn("TrainWorkspace.linkNodeModules")(function* (
+  staged: string,
+  workParent: string,
+  deps: { readonly dir: string },
+  manifests: readonly string[],
+) {
+  yield* Effect.try({
+    try: () => {
+      const workGid = statSync(workParent).gid;
+      const myGid = process.getgid?.();
+      const setWorkGroup = (p: string) => {
+        if (myGid !== undefined && workGid !== myGid) chownSync(p, -1, workGid);
+      };
+      for (const m of manifests.filter((p) => p.endsWith("package.json"))) {
+        const sub = dirname(m) === "." ? "" : dirname(m);
+        const target = join(deps.dir, sub, "node_modules");
+        if (!existsSync(target)) continue;
+        const dst = join(staged, sub, "node_modules");
+        if (sub === "") {
+          // A real root node_modules of links: tools that write caches there (Vitest's .vite) write into the batch tree,
+          // never into the shared, read-only install.
+          mkdirSync(dst, { mode: 0o770 });
+          setWorkGroup(dst);
+          chmodSync(dst, 0o770);
+          for (const entry of readdirSync(target)) symlinkSync(join(target, entry), join(dst, entry));
+        } else {
+          symlinkSync(target, dst);
+        }
+      }
+      setWorkGroup(staged);
+      chmodSync(staged, 0o750);
+    },
+    catch: (cause) => new WorkspaceError({ operation: "materialize.link", detail: "failed to link node_modules", cause }),
+  });
+});
+
+/**
+ * Let `fill` write a tree into a private `0700` staging directory, link `node_modules`, and atomically `renameSync`
+ * the finished tree into `dir`. Because nothing touches `dir` directly, the checker cannot race the extraction or
+ * plant symlinks during materialization (SEC-03).
+ */
+const stageAndPublish = Effect.fn("TrainWorkspace.stageAndPublish")(function* (
+  dir: string,
+  deps: { readonly dir: string },
+  manifests: readonly string[],
+  stagingRoot: string | undefined,
+  fill: (staged: string) => Effect.Effect<void, WorkspaceError>,
+) {
+  const workParent = dirname(dir);
+  const staged = yield* Effect.try({
+    try: () => {
+      mkdirSync(workParent, { recursive: true });
+      const stageBase = stagingRoot ?? workParent;
+      if (stagingRoot) {
+        mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
+        sweepStaging(stagingRoot);
+      }
+      return mkdtempSync(join(stageBase, ".stage-"));
+    },
+    catch: (cause) => new WorkspaceError({ operation: "materialize.mkdir", detail: "failed to prepare staging dir", cause }),
+  });
+
+  let published = false;
+  return yield* Effect.gen(function* () {
+    yield* fill(staged);
+    yield* linkNodeModules(staged, workParent, deps, manifests);
+    yield* Effect.try({
+      try: () => {
+        publishTree(staged, dir, stagingRoot ?? workParent);
+        published = true;
+      },
+      catch: (cause) => new WorkspaceError({ operation: "materialize.publish", detail: "failed to publish batch dir", cause }),
+    });
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        if (!published) rmSync(staged, { recursive: true, force: true });
+      }),
+    ),
+  );
+});
+
+/** Extract `tip` into `dir` (staged, see `stageAndPublish`) and link every node_modules the deps install produced. */
 export const materialize = Effect.fn("TrainWorkspace.materialize")(function* (
   mirrorDir: string,
   tip: string,
@@ -190,36 +353,15 @@ export const materialize = Effect.fn("TrainWorkspace.materialize")(function* (
   deps: { readonly dir: string },
   manifests: readonly string[],
   env: Record<string, string | undefined>,
+  stagingRoot?: string,
 ) {
-  yield* Effect.try({
-    try: () => {
-      rmSync(dir, { recursive: true, force: true });
-      mkdirSync(dir, { recursive: true });
-    },
-    catch: (cause) => new WorkspaceError({ operation: "materialize.mkdir", detail: "failed to prepare work dir", cause }),
-  });
-
-  yield* extractArchive(mirrorDir, tip, dir, env);
-
-  yield* Effect.try({
-    try: () => {
-      for (const m of manifests.filter((p) => p.endsWith("package.json"))) {
-        const sub = dirname(m) === "." ? "" : dirname(m);
-        const target = join(deps.dir, sub, "node_modules");
-        if (!existsSync(target)) continue;
-        if (sub === "") {
-          // A real root node_modules of links: tools that write caches there (Vitest's .vite) write into the batch tree,
-          // never into the shared, read-only install.
-          mkdirSync(join(dir, "node_modules"));
-          for (const entry of readdirSync(target)) symlinkSync(join(target, entry), join(dir, "node_modules", entry));
-        } else {
-          symlinkSync(target, join(dir, sub, "node_modules"));
-        }
-      }
-    },
-    catch: (cause) => new WorkspaceError({ operation: "materialize.link", detail: "failed to link node_modules", cause }),
-  });
+  yield* stageAndPublish(dir, deps, manifests, stagingRoot, (staged) => extractArchive(mirrorDir, tip, staged, env));
 });
+
+const BaseTreeState = Schema.Struct({
+  sha: Schema.String,
+});
+const decodeBaseTreeState = Schema.decodeUnknownEffect(Schema.fromJsonString(BaseTreeState));
 
 const MaterializeState = Schema.Struct({
   tip: Schema.String,
@@ -230,8 +372,23 @@ const decodeMaterializeState = Schema.decodeUnknownEffect(Schema.fromJsonString(
 
 const MAX_INCREMENTAL_FILES = 2000;
 const ARCHIVE_PATH_CHUNK = 400;
+const RAW_DIFF_META = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]+ [0-9a-f]+ ([AMDT])$/;
 
-const readDiffNameStatus = Effect.fn("TrainWorkspace.readDiffNameStatus")(function* (
+interface ParsedIncrementalDiff {
+  readonly write: string[];
+  readonly del: string[];
+  /** Paths whose file type changed (e.g. file <-> symlink): removed before `tar -x` so extraction cannot collide. */
+  readonly delBeforeWrite: string[];
+}
+
+function writeStateAtomic(statePath: string, data: unknown): void {
+  const tmp = `${statePath}.tmp-${process.pid}`;
+  mkdirSync(dirname(statePath), { recursive: true });
+  writeFileSync(tmp, JSON.stringify(data));
+  renameSync(tmp, statePath);
+}
+
+const readDiffRaw = Effect.fn("TrainWorkspace.readDiffRaw")(function* (
   mirrorDir: string,
   oldTip: string,
   newTip: string,
@@ -240,10 +397,33 @@ const readDiffNameStatus = Effect.fn("TrainWorkspace.readDiffNameStatus")(functi
   return yield* Effect.callback<string, WorkspaceError>((resume) => {
     const chunks: Buffer[] = [];
     let err = "";
-    const child = spawn("git", ["-C", mirrorDir, "diff-tree", "-r", "-z", "--name-status", "--no-renames", oldTip, newTip], {
-      env: env as Record<string, string>,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      "git",
+      [
+        "-C",
+        mirrorDir,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "diff-tree",
+        "-r",
+        "-z",
+        "--raw",
+        "--no-renames",
+        oldTip,
+        newTip,
+      ],
+      {
+        env: {
+          ...env,
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+        } as Record<string, string>,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     child.stdout.on("data", (b: Buffer) => chunks.push(b));
     child.stderr.on("data", (b: Buffer) => {
       err = (err + b.toString()).slice(-2000);
@@ -257,21 +437,33 @@ const readDiffNameStatus = Effect.fn("TrainWorkspace.readDiffNameStatus")(functi
   });
 });
 
-function parseIncrementalDiff(raw: string): { readonly write: string[]; readonly del: string[] } | undefined {
-  const parts = raw.split("\0");
-  if (parts.at(-1) === "") parts.pop();
-  if (parts.length % 2 !== 0) return undefined;
+export function parseRawIncrementalDiff(raw: string): ParsedIncrementalDiff | undefined {
+  const parsed = parseRawZ(raw);
+  if (Result.isFailure(parsed)) return undefined;
   const write: string[] = [];
   const del: string[] = [];
-  for (let i = 0; i < parts.length; i += 2) {
-    const status = parts[i]!;
-    const path = parts[i + 1]!;
-    if (!path || path.startsWith("/") || path.split("/").includes("..")) return undefined;
-    if (status === "A" || status === "M") write.push(path);
-    else if (status === "D") del.push(path);
-    else return undefined;
+  const delBeforeWrite: string[] = [];
+  for (const { meta, path } of parsed.success) {
+    if (!path || path.startsWith("/") || path === ".git" || path.startsWith(".git/") || path.split("/").includes("..")) {
+      return undefined;
+    }
+    const m = RAW_DIFF_META.exec(meta);
+    if (!m) return undefined;
+    const [, oldMode, newMode, status] = m;
+    // Submodule / gitlink transitions fall back to a full extraction.
+    if (oldMode === "160000" || newMode === "160000") return undefined;
+    if (status === "A" || status === "M") {
+      write.push(path);
+    } else if (status === "D") {
+      del.push(path);
+    } else if (status === "T") {
+      delBeforeWrite.push(path);
+      write.push(path);
+    } else {
+      return undefined;
+    }
   }
-  return write.length + del.length <= MAX_INCREMENTAL_FILES ? { write, del } : undefined;
+  return write.length + del.length <= MAX_INCREMENTAL_FILES ? { write, del, delBeforeWrite } : undefined;
 }
 
 function pruneEmptyParents(rootDir: string, relPath: string): void {
@@ -287,11 +479,145 @@ function pruneEmptyParents(rootDir: string, relPath: string): void {
   }
 }
 
+const applyDiffToDir = Effect.fn("TrainWorkspace.applyDiffToDir")(function* (
+  mirrorDir: string,
+  targetTip: string,
+  dir: string,
+  parsed: ParsedIncrementalDiff,
+  env: Record<string, string | undefined>,
+) {
+  for (const p of parsed.del) {
+    rmSync(join(dir, p), { recursive: true, force: true });
+    pruneEmptyParents(dir, p);
+  }
+  for (const p of parsed.delBeforeWrite) {
+    rmSync(join(dir, p), { recursive: true, force: true });
+  }
+  for (let i = 0; i < parsed.write.length; i += ARCHIVE_PATH_CHUNK) {
+    const chunk = parsed.write.slice(i, i + ARCHIVE_PATH_CHUNK);
+    yield* extractArchive(mirrorDir, targetTip, dir, env, chunk);
+  }
+  // Backdate newly extracted files by 5 s so validate's 2 s racy-mtime guard allows L1 hits on the next rebuild.
+  const aged = new Date((yield* Clock.currentTimeMillis) - 5000);
+  for (const p of parsed.write) {
+    try {
+      utimesSync(join(dir, p), aged, aged);
+    } catch {
+      // Symlinks or unusual entries simply miss L1 and hit L2.
+    }
+  }
+});
+
 /**
- * Incrementally update a persistent batch worktree `dir` from its previous materialized commit to `tip`.
- * Keeps inodes and mtimes stable for unchanged files so `validate`'s L1 SQLite stat cache gets ~99.7% hits across
- * batches and rebuilds. Removes `${dir}.state.json` before mutating so any crash or interruption falls back cleanly to
- * a full `materialize`.
+ * Maintain a persistent, node_modules-free `base/` tree at `baseSha`, synced incrementally from its previous SHA
+ * via `git diff-tree -r -z --raw`. Clears `${baseDir}.state.json` before mutating so an interrupted or dirty `base/`
+ * falls back cleanly to a full archive extract.
+ */
+export const syncBaseTree = Effect.fn("TrainWorkspace.syncBaseTree")(function* (
+  mirrorDir: string,
+  baseSha: string,
+  baseDir: string,
+  env: Record<string, string | undefined>,
+) {
+  const statePath = `${baseDir}.state.json`;
+  const prev = existsSync(baseDir) && existsSync(statePath)
+    ? yield* Effect.try(() => readFileSync(statePath, "utf8")).pipe(
+      Effect.flatMap(decodeBaseTreeState),
+      Effect.catch(() => Effect.succeed(undefined)),
+    )
+    : undefined;
+
+  if (prev) {
+    if (prev.sha === baseSha) return { incremental: true, changed: 0 };
+    const diffRaw = yield* readDiffRaw(mirrorDir, prev.sha, baseSha, env).pipe(
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+    const parsed = diffRaw !== undefined ? parseRawIncrementalDiff(diffRaw) : undefined;
+    if (parsed) {
+      rmSync(statePath, { force: true });
+      const applied = yield* applyDiffToDir(mirrorDir, baseSha, baseDir, parsed, env).pipe(
+        Effect.as(true),
+        Effect.catch(() => Effect.succeed(false)),
+      );
+      if (applied) {
+        writeStateAtomic(statePath, { sha: baseSha });
+        return { incremental: true, changed: parsed.write.length + parsed.del.length };
+      }
+    }
+  }
+
+  rmSync(statePath, { force: true });
+  yield* Effect.try({
+    try: () => {
+      rmSync(baseDir, { recursive: true, force: true });
+      mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    },
+    catch: (cause) => new WorkspaceError({ operation: "syncBaseTree.mkdir", detail: "failed to prepare base dir", cause }),
+  });
+  yield* extractArchive(mirrorDir, baseSha, baseDir, env);
+  writeStateAtomic(statePath, { sha: baseSha });
+  return { incremental: false, changed: 0 };
+});
+
+/**
+ * Materialize `tip` into `dir` by syncing the persistent `base/` tree to `baseSha`, cloning it via unprivileged CoW
+ * (`cp -a --reflink=auto`) in the staging directory, applying only the `baseSha..tip` delta via `git diff-tree -r -z --raw`, and linking
+ * `node_modules`. Falls back cleanly to a full `materialize` if `base/` is unavailable, the clone fails, or the
+ * delta cannot be applied incrementally.
+ */
+export const materializeFromBase = Effect.fn("TrainWorkspace.materializeFromBase")(function* (
+  mirrorDir: string,
+  baseSha: string,
+  tip: string,
+  baseDir: string,
+  dir: string,
+  deps: { readonly dir: string },
+  manifests: readonly string[],
+  env: Record<string, string | undefined>,
+  stagingRoot?: string,
+) {
+  const fast = yield* Effect.gen(function* () {
+    const baseRes = yield* syncBaseTree(mirrorDir, baseSha, baseDir, env);
+    let delta: ParsedIncrementalDiff | undefined;
+    if (tip !== baseSha) {
+      const diffRaw = yield* readDiffRaw(mirrorDir, baseSha, tip, env);
+      delta = parseRawIncrementalDiff(diffRaw);
+      if (!delta) return undefined;
+    }
+    const change = delta;
+    yield* stageAndPublish(dir, deps, manifests, stagingRoot, Effect.fnUntraced(function* (staged) {
+      yield* runCommand(["cp", "-a", "--reflink=auto", `${baseDir}/.`, staged], staged, env);
+      if (change && (change.write.length > 0 || change.del.length > 0)) {
+        yield* applyDiffToDir(mirrorDir, tip, staged, change, env);
+      }
+    }));
+    return {
+      fromBase: true,
+      baseIncremental: baseRes.incremental,
+      changed: delta ? delta.write.length + delta.del.length : 0,
+    };
+  }).pipe(Effect.catch(() => Effect.succeed(undefined)));
+
+  if (fast) return fast;
+  yield* materialize(mirrorDir, tip, dir, deps, manifests, env, stagingRoot);
+  return { fromBase: false, baseIncremental: false, changed: 0 };
+});
+
+export interface MaterializeIncrementalOptions {
+  /** Private directory (`0700`, same filesystem as the worktree) that full trees are built in before the rename. */
+  readonly stagingRoot?: string;
+  /** Persistent base tree directory synced to `baseSha`; used as CoW fallback whenever `dir` must be recreated. */
+  readonly baseDir?: string;
+  readonly baseSha?: string;
+}
+
+/**
+ * Incrementally update a persistent batch worktree `dir` from its previous materialized commit to `tip` using
+ * `git diff-tree -r -z --raw`. Keeps inodes and mtimes stable for unchanged files so `validate`'s L1 SQLite stat
+ * cache gets ~99.7% hits across batches and rebuilds. When `dir` is missing, dirty, its deps changed, or `prev.tip`
+ * is no longer reachable, clones the persistent `base/` tree (`cp -a --reflink=auto`) + delta when provided, or
+ * falls back cleanly to a full `materialize`; both stage in the private `stagingRoot` and rename into place. The
+ * incremental update itself writes into `dir` in place: that is what keeps the inodes stable.
  */
 export const materializeIncremental = Effect.fn("TrainWorkspace.materializeIncremental")(function* (
   mirrorDir: string,
@@ -300,57 +626,55 @@ export const materializeIncremental = Effect.fn("TrainWorkspace.materializeIncre
   deps: { readonly dir: string },
   manifests: readonly string[],
   env: Record<string, string | undefined>,
+  opts: MaterializeIncrementalOptions = {},
 ) {
   const statePath = `${dir}.state.json`;
   const manifestsKey = [...manifests].sort().join("\n");
-  const prev = existsSync(dir) && existsSync(statePath)
+  const prev = hasPublishedMode(dir) && existsSync(statePath)
     ? yield* Effect.try(() => readFileSync(statePath, "utf8")).pipe(
       Effect.flatMap(decodeMaterializeState),
       Effect.catch(() => Effect.succeed(undefined)),
     )
     : undefined;
 
+  const keepBaseWarm = () =>
+    opts.baseDir && opts.baseSha && existsSync(opts.baseDir)
+      ? syncBaseTree(mirrorDir, opts.baseSha, opts.baseDir, env).pipe(Effect.ignore)
+      : Effect.void;
+
   if (prev && prev.depsDir === deps.dir && prev.manifestsKey === manifestsKey) {
-    if (prev.tip === tip) return { incremental: true, changed: 0 };
-    const diffRaw = yield* readDiffNameStatus(mirrorDir, prev.tip, tip, env).pipe(
+    if (prev.tip === tip) {
+      yield* keepBaseWarm();
+      return { incremental: true, changed: 0 };
+    }
+    const diffRaw = yield* readDiffRaw(mirrorDir, prev.tip, tip, env).pipe(
       Effect.catch(() => Effect.succeed(undefined)),
     );
-    const parsed = diffRaw !== undefined ? parseIncrementalDiff(diffRaw) : undefined;
+    const parsed = diffRaw !== undefined ? parseRawIncrementalDiff(diffRaw) : undefined;
     if (parsed) {
       // Clear state before mutating so a partial update never looks valid to the next run.
       rmSync(statePath, { force: true });
-      const applied = yield* Effect.gen(function* () {
-        for (const p of parsed.del) {
-          rmSync(join(dir, p), { force: true });
-          pruneEmptyParents(dir, p);
-        }
-        for (let i = 0; i < parsed.write.length; i += ARCHIVE_PATH_CHUNK) {
-          const chunk = parsed.write.slice(i, i + ARCHIVE_PATH_CHUNK);
-          yield* extractArchive(mirrorDir, tip, dir, env, chunk);
-        }
-        // Backdate newly extracted files by 5 s so validate's 2 s racy-mtime guard allows L1 hits on the next rebuild.
-        const aged = new Date((yield* Clock.currentTimeMillis) - 5000);
-        for (const p of parsed.write) {
-          try {
-            utimesSync(join(dir, p), aged, aged);
-          } catch {
-            // Symlinks or unusual entries simply miss L1 and hit L2.
-          }
-        }
-      }).pipe(
+      const applied = yield* applyDiffToDir(mirrorDir, tip, dir, parsed, env).pipe(
         Effect.as(true),
         Effect.catch(() => Effect.succeed(false)),
       );
       if (applied) {
-        writeFileSync(statePath, JSON.stringify({ tip, depsDir: deps.dir, manifestsKey }));
+        writeStateAtomic(statePath, { tip, depsDir: deps.dir, manifestsKey });
+        yield* keepBaseWarm();
         return { incremental: true, changed: parsed.write.length + parsed.del.length };
       }
     }
   }
 
   rmSync(statePath, { force: true });
-  yield* materialize(mirrorDir, tip, dir, deps, manifests, env);
-  writeFileSync(statePath, JSON.stringify({ tip, depsDir: deps.dir, manifestsKey }));
+  if (opts.baseDir && opts.baseSha) {
+    const res = yield* materializeFromBase(mirrorDir, opts.baseSha, tip, opts.baseDir, dir, deps, manifests, env, opts.stagingRoot);
+    writeStateAtomic(statePath, { tip, depsDir: deps.dir, manifestsKey });
+    return { incremental: res.fromBase && res.baseIncremental, changed: res.changed };
+  }
+
+  yield* materialize(mirrorDir, tip, dir, deps, manifests, env, opts.stagingRoot);
+  writeStateAtomic(statePath, { tip, depsDir: deps.dir, manifestsKey });
   return { incremental: false, changed: 0 };
 });
 

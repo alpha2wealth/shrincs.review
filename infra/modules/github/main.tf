@@ -56,9 +56,9 @@ resource "github_repository_ruleset" "main" {
     bypass_mode = "always"
   }
 
-  # Optional live merge-train bypass actor (shrincs-review-queue or shrincs-review-train App, ADR 5098 / SEC-23).
+  # Merge-train bypass actors (shrincs-review-queue and/or shrincs-review-train App, ADR 5098 / SEC-23).
   dynamic "bypass_actors" {
-    for_each = var.merge_train_bypass_app_id == null ? [] : [var.merge_train_bypass_app_id]
+    for_each = var.merge_train_bypass_app_ids
     content {
       actor_id    = bypass_actors.value
       actor_type  = "Integration"
