@@ -136,7 +136,8 @@ pub struct Settings {
     pub snapshots_aside: bool,
     /// MAX_CONNECTIONS: more wait in the listen queue.
     pub max_connections: usize,
-    /// SQLite `PRAGMA wal_autocheckpoint` override; `Some(0)` disables automatic checkpointing when Litestream manages WAL.
+    /// SQLITE_WAL_AUTOCHECKPOINT: `PRAGMA wal_autocheckpoint` in pages; None leaves SQLite's 1000. With 0 nothing but Litestream
+    /// checkpoints, so the WAL grows without a limit while Litestream is down. That is an operator's decision, never inferred.
     pub sqlite_wal_autocheckpoint: Option<u32>,
 }
 
@@ -226,20 +227,7 @@ pub fn load_api_config(env: &Env, log: &dyn Fn(&str)) -> Result<Settings, String
     };
     let issue_filer = env.get("ISSUE_FILER").map(String::as_str);
     let issue_filer_absence = if issue_filer_enabled(issue_filer, outside.broker.as_deref()).is_some() { None } else if issue_filer == Some("0") { Some("disabled") } else { Some("unconfigured") };
-    let sqlite_wal_autocheckpoint = if let Some(pages) = number(env, "SQLITE_WAL_AUTOCHECKPOINT", |n| n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&n))? {
-        Some(pages as u32)
-    } else if let Some(raw) = env.get("LITESTREAM_MANAGED").filter(|v| !v.is_empty()) {
-        match raw.as_str() {
-            "1" | "true" => Some(0),
-            "0" | "false" => None,
-            _ => return Err("invalid environment variable LITESTREAM_MANAGED".into()),
-        }
-    } else if env.get("BACKUP_BUCKET").is_some_and(|v| !js::trim(v).is_empty()) {
-        // Production hosts configured with a Litestream backup bucket delegate WAL checkpointing to Litestream.
-        Some(0)
-    } else {
-        None
-    };
+    let sqlite_wal_autocheckpoint = number(env, "SQLITE_WAL_AUTOCHECKPOINT", |n| n.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&n))?.map(|n| n as u32);
     Ok(Settings {
         secrets: ApiSecrets { internal_hmac_key: required(env, "INTERNAL_HMAC_KEY")?, address_hash_key: required(env, "ADDRESS_HASH_KEY")?, bot_request_key: required(env, "BOT_REQUEST_KEY")? },
         config, db_path, port, repo_root: boot.root.clone(), boot, content_sync, auto_review, issue_filer_absence, outside,

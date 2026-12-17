@@ -454,25 +454,22 @@ pub fn is_unique_violation(e: &rusqlite::Error) -> bool {
 /// Page cache budget per connection (negative = KiB): 64 MiB for writer, 16 MiB for readers.
 pub const WRITER_CACHE_KIB: i64 = -65_536;
 pub const READER_CACHE_KIB: i64 = -16_384;
-/// Memory-mapped I/O window (2 GiB); SQLite maps only up to the actual database file size.
-pub const MMAP_SIZE_BYTES: i64 = 2_147_483_648;
 
 /// Connection options for opening the writer database.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DbOptions {
-    /// Override `PRAGMA wal_autocheckpoint` (pages); `Some(0)` disables automatic checkpointing for Litestream-managed hosts.
+    /// Override `PRAGMA wal_autocheckpoint` (pages). `Some(0)`: only Litestream checkpoints, and the WAL grows while it is down.
     pub wal_autocheckpoint: Option<u32>,
 }
 
 fn tune(c: &Connection, reader: bool) -> rusqlite::Result<()> {
     let cache = if reader { READER_CACHE_KIB } else { WRITER_CACHE_KIB };
     // rusqlite's build turns foreign keys on by default; Bun's does not. No table declares one.
+    // `synchronous` stays FULL, SQLite's default: an answered write (points, the audit chain) survives a power cut.
     c.execute_batch(&format!(
         "PRAGMA foreign_keys = OFF;
-         PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = {cache};
-         PRAGMA mmap_size = {MMAP_SIZE_BYTES};"
+         PRAGMA cache_size = {cache};"
     ))?;
     c.busy_timeout(Duration::from_millis(5000))?;
     c.set_prepared_statement_cache_capacity(512);
@@ -566,6 +563,20 @@ mod tests {
         let shared = open_db(None).unwrap();
         let v = Db::hold(&shared).get::<(String, String)>("SELECT sqlite_version(), sqlite_source_id()", []).unwrap().unwrap();
         assert_eq!(v, ("3.54.1".into(), "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76".into()));
+    }
+
+    /// A committed write is on the disk, and the checkpoints are SQLite's unless the host says otherwise.
+    #[test]
+    fn durability() {
+        let dir = std::env::temp_dir().join(format!("shrincs-db-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pragma = |s: &Shared, name: &str| s.lock().query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        for (file, set, pages) in [("a.sqlite", None, 1000), ("b.sqlite", Some(0), 0), ("c.sqlite", Some(5000), 5000)] {
+            let writer = open_db_with(Some(&dir.join(file)), DbOptions { wal_autocheckpoint: set }).unwrap();
+            assert_eq!((pragma(&writer, "synchronous"), pragma(&writer, "wal_autocheckpoint"), pragma(&writer, "mmap_size")), (2, pages, 0));
+            assert_eq!(pragma(&open_reader(&dir.join(file)).unwrap(), "synchronous"), 2);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What node:sqlite under Bun 1.4.5 stores and gives back.
