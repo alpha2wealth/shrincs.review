@@ -4,8 +4,8 @@
 //! An entry keeps the record, and reads texts, links,
 //! pins and facts from it when a tool asks.
 //!
-//! The word index is a map in memory. It only says which entries hold a word: it ranks nothing. A word in the title counts 3, anywhere else 1, and equal scores come in the order of
-//! the IDs (`search` in tools.rs).
+//! The word index is a map in memory. It only says which entries hold a word: it ranks nothing. A word in the title counts 3, anywhere else 1, an exact identifier/symbol query
+//! gets a strong case-insensitive boost above tokenized overlap, and equal scores come in the order of the IDs (`search` in tools.rs).
 use super::related_records::{RelatedIndex, RelatedView, Retired};
 use crate::checker::loader::read_content;
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
         knowledge_web::{BuildAtlasOptions, KnowledgeAtlas, build_knowledge_atlas},
         model::{RecordFile, RepoContent}, policy::Policy, text::{ascii_runs, has_word, tokens},
     },
-    context::{App, Ctx}, js, latch::OneMaker, task_catalog::Loose, tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, derive_ctx, live_state}, window::task_window, util::{Object, Res, numbers, strings},
+    context::Ctx, js, latch::OneMaker, task_catalog::Loose, tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, derive_ctx, live_state}, window::task_window, util::{Object, Res, numbers, strings},
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -28,7 +28,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
-    sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering as AtomicOrdering}},
+    sync::{Arc, OnceLock},
 };
 
 /// Kinds the MCP tools filter on. `node` covers the curated graph (SPC, CON, COD, IMP, QST, EXP, PRF, TVS, ADP).
@@ -191,6 +191,8 @@ pub struct Corpus {
     pub atlas: Arc<KnowledgeAtlas>,
     finding_web: Arc<OnceLock<Arc<FindingWebIndex>>>,
     atlas_built_at_ms: i64,
+    /// `outcomes` changed after `atlas` was made: it is made again once `ATLAS_REBUILD_DEBOUNCE_MS` have passed.
+    atlas_stale: bool,
     pub baseline_current: String,
     pub built_at: String,
     /// The same indexes of `derived`, and what the retired tasks count for in the static one.
@@ -239,6 +241,10 @@ impl Corpus {
     /// Lazily-built inverted index for `finding_web`, shared across requests and incremental patches that reuse `atlas`.
     pub fn finding_web_index(&self) -> Arc<FindingWebIndex> {
         self.finding_web.get_or_init(|| Arc::new(FindingWebIndex::build(&self.atlas))).clone()
+    }
+    /// Whether a postponed rebuild of the atlas is due.
+    fn atlas_due(&self, now_ms: i64) -> bool {
+        self.atlas_stale && debounce_over(self.atlas_built_at_ms, now_ms)
     }
     /// Identity pointer of the underlying `KnowledgeAtlas` (useful for verifying atlas reuse across incremental patches).
     pub fn atlas_ptr(&self) -> *const KnowledgeAtlas {
@@ -372,7 +378,8 @@ impl Corpus {
     }
 
     /// `score` for every entry that scores above zero: 1000 for the entry with the ID `raw`; otherwise, for each of the first
-    /// 16 words of the query, 3 when the title holds it and 1 when another text or the ID does.
+    /// 16 words of the query, 3 when the title holds it and 1 when another text or the ID does, plus a strong exact
+    /// case-insensitive boost when `raw` is an identifier/symbol query (see `identifier_query`).
     pub fn scores(&self, words: &[String], raw: &str) -> Vec<(u32, Live<'_>)> {
         let words = &words[..words.len().min(MAX_QUERY_TOKENS)];
         let index = || self.base.words.get_or_init(|| WordIndex::build(&self.base.entries));
@@ -431,18 +438,21 @@ impl Corpus {
                 score[from..].iter_mut().zip(found).for_each(|(s, f)| *s += f);
             }
         }
+        if let Some(ident) = identifier_query(raw) {
+            score.par_iter_mut().enumerate().for_each(|(i, s)| *s = s.saturating_add(self.at(i as u32).entry.identifier_boost(ident)));
+        }
         if !raw.is_empty() {
             let raw_lower = raw.to_lowercase();
             if let Some(&i) = self.base.lower_index.get(&raw_lower) {
-                score[i as usize] = 1000;
+                score[i as usize] = EXACT_ID_SCORE;
             }
             for (k, i) in &self.base.lower_dups {
                 if *k == raw_lower {
-                    score[*i as usize] = 1000;
+                    score[*i as usize] = EXACT_ID_SCORE;
                 }
             }
             if let Some(&i) = self.derived_lower_index.get(&raw_lower) {
-                score[i as usize] = 1000;
+                score[i as usize] = EXACT_ID_SCORE;
             }
         }
         score.into_iter().enumerate().filter(|(_, s)| *s > 0).map(|(i, s)| (s, self.at(i as u32))).collect()
@@ -490,24 +500,9 @@ fn or_null_of(r: &RecordFile, key: &str) -> Value {
 
 // ---- building -----------------------------------------------------------------------------------------------------
 
-/// Monotonic per-App counter bumped on designation mutations.
-#[derive(Default)]
-struct DesignationGeneration(AtomicU64);
-
-/// Increment the per-App monotonic designation generation counter (O(1), lock-free).
-pub fn bump_designation_generation(app: &App) -> u64 {
-    app.state.get(DesignationGeneration::default).0.fetch_add(1, AtomicOrdering::AcqRel) + 1
-}
-
-/// Read the current per-App monotonic designation generation counter.
-pub fn designation_generation(app: &App) -> u64 {
-    app.state.get(DesignationGeneration::default).0.load(AtomicOrdering::Acquire)
-}
-
 /// Lightweight O(1) stamp of designations state without full-row materialization, sorting, or SHA-256 hashing (ADR 0035).
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct DesignationVersion {
-    generation: u64,
     audit_seq: i64,
     count: i64,
     latest: String,
@@ -515,7 +510,6 @@ struct DesignationVersion {
 }
 
 fn designation_version(ctx: &Ctx) -> Res<DesignationVersion> {
-    let generation = designation_generation(&ctx.app);
     // Four O(log N) covering-index rightmost seeks on `audit_op_seq`.
     let audit_seq = ctx.db.get::<i64>(
         "SELECT MAX(s) FROM (
@@ -544,7 +538,7 @@ fn designation_version(ctx: &Ctx) -> Res<DesignationVersion> {
          FROM designations",
         [],
     )?.unwrap_or((0, String::new(), 0));
-    Ok(DesignationVersion { generation, audit_seq, count, latest, checksum })
+    Ok(DesignationVersion { audit_seq, count, latest, checksum })
 }
 
 /// Maximum number of changed finding designations patched incrementally before falling back to a full rebuild.
@@ -554,6 +548,11 @@ const MAX_INCREMENTAL_PATCH: usize = 32;
 const ATLAS_DEBOUNCE_MIN_ENTRIES: usize = 500;
 /// Debounce window (ms) for coalescing `build_knowledge_atlas` rebuilds during rapid auto-review completions.
 const ATLAS_REBUILD_DEBOUNCE_MS: i64 = 30_000;
+
+/// Whether the debounce window has passed, or the clock went back.
+fn debounce_over(built_at_ms: i64, now_ms: i64) -> bool {
+    !(0..ATLAS_REBUILD_DEBOUNCE_MS).contains(&now_ms.saturating_sub(built_at_ms))
+}
 
 /// The last corpus, with the content and designations it was built from. Requests at the same time share one build.
 #[derive(Default)]
@@ -573,7 +572,8 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
     let Some(repo) = &ctx.repo else { return build(ctx, None).map(Arc::new) };
     let version = designation_version(ctx)?;
     let cache = ctx.app.state.get(Cache::default);
-    let last = || cache.last.lock().as_ref().filter(|(r, v, _)| Arc::ptr_eq(r, repo) && *v == version).map(|k| k.2.clone());
+    // A postponed atlas is due even when no other designation follows the one that left it behind.
+    let last = || cache.last.lock().as_ref().filter(|(r, v, c)| Arc::ptr_eq(r, repo) && *v == version && !c.atlas_due(ctx.now())).map(|k| k.2.clone());
     cache.maker.get(ctx, "corpus", last, || {
         let prev = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
         let c = if let Some(prev) = prev {
@@ -645,7 +645,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
             changed.push(id.clone());
         }
     }
-    if changed.is_empty() {
+    if changed.is_empty() && !prev.atlas_due(ctx.now()) {
         return Ok(PatchOutcome::Unchanged);
     }
     if changed.len() > MAX_INCREMENTAL_PATCH {
@@ -666,7 +666,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
     let assessment = derive_ctx(ctx, Some(repo))?;
     let mut live = prev.live.clone();
     let mut outcomes = prev.outcomes.clone();
-    let mut outcome_impacted = false;
+    let mut outcome_impacted = prev.atlas_stale;
     let mut derived_impacted = false;
 
     for (id, entry_idx, finding_idx) in finding_targets {
@@ -681,9 +681,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
                 outcome_impacted = true;
             }
             if is_derived_graveyard_state(&old.state) || is_derived_graveyard_state(&new_outcome.state) {
-                if old.state != new_outcome.state || old.duplicate_of != new_outcome.duplicate_of {
-                    derived_impacted = true;
-                }
+                derived_impacted = true;
             }
         } else {
             outcome_impacted = true;
@@ -705,8 +703,8 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
     };
 
     let now_ms = ctx.now();
-    let debounce_atlas = prev.base.entries.len() >= ATLAS_DEBOUNCE_MIN_ENTRIES
-        && now_ms.saturating_sub(prev.atlas_built_at_ms) < ATLAS_REBUILD_DEBOUNCE_MS;
+    let debounce_atlas = prev.base.entries.len() >= ATLAS_DEBOUNCE_MIN_ENTRIES && !debounce_over(prev.atlas_built_at_ms, now_ms);
+    let atlas_stale = outcome_impacted && debounce_atlas;
     let (atlas, finding_web, atlas_built_at_ms) = if !outcome_impacted || debounce_atlas {
         (prev.atlas.clone(), prev.finding_web.clone(), prev.atlas_built_at_ms)
     } else {
@@ -741,6 +739,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         atlas,
         finding_web,
         atlas_built_at_ms,
+        atlas_stale,
         baseline_current: prev.baseline_current.clone(),
         built_at: ctx.now_iso(),
         derived_related: OnceLock::new(),
@@ -934,7 +933,7 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
             base: Arc::new(build_static(&ctx.policy, None)), live: vec![], derived: vec![], derived_index: HashMap::new(), derived_lower_index: HashMap::new(), derived_incoming: IndexMap::new(), outcomes: IndexMap::new(),
             follow_up_tasks: HashMap::new(), live_task_states: Arc::new(HashMap::new()), node_statuses: Arc::new(Object::new()), assessments: Arc::new(HashMap::new()), designations: HashMap::new(), repo: None,
             atlas: Arc::new(build_knowledge_atlas(&empty, BuildAtlasOptions { policy: Some(ctx.policy.clone()), ..Default::default() })?),
-            finding_web: Arc::new(OnceLock::new()), atlas_built_at_ms: now_ms,
+            finding_web: Arc::new(OnceLock::new()), atlas_built_at_ms: now_ms, atlas_stale: false,
             baseline_current: "R0".into(), built_at: built_at(), derived_related: OnceLock::new(),
         });
     };
@@ -981,7 +980,7 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
     Ok(Corpus {
         live, derived, derived_index, derived_lower_index, derived_incoming, outcomes, follow_up_tasks,
         live_task_states: Arc::new(live_task_states), node_statuses: Arc::new(derived_all.nodes), assessments: Arc::new(derived_all.assessments),
-        designations, repo: Some(repo.clone()), atlas, finding_web: Arc::new(OnceLock::new()), atlas_built_at_ms: now_ms,
+        designations, repo: Some(repo.clone()), atlas, finding_web: Arc::new(OnceLock::new()), atlas_built_at_ms: now_ms, atlas_stale: false,
         baseline_current: repo.baseline_current.clone(), built_at: built_at(), base, derived_related: OnceLock::new(),
     })
 }
@@ -991,6 +990,41 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
 /// Query tokens scored per entry. The MCP tools are unauthenticated, and each token costs time.
 pub const MAX_QUERY_TOKENS: usize = 16;
 
+/// Exact record-ID score (case-insensitive).
+const EXACT_ID_SCORE: u32 = 1000;
+/// Identifier/symbol boosts, each above the maximum tokenized word score (`MAX_QUERY_TOKENS * 3`).
+const IDENTIFIER_ID_BOOST: u32 = 400;
+const IDENTIFIER_TITLE_BOOST: u32 = 240;
+const IDENTIFIER_FIELD_BOOST: u32 = 120;
+
+/// Whether `raw` is a single identifier/symbol-like query (snake_case, camelCase, path, symbol or ID), and its trimmed
+/// form. Plain multi-word prose and plain single lowercase words take tokenized search only.
+pub fn identifier_query(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    for q in ['"', '`', '\''] {
+        s = s.strip_prefix(q).and_then(|x| x.strip_suffix(q)).unwrap_or(s);
+    }
+    if s.len() < 3 || !s.is_ascii() || s.bytes().any(|b| b.is_ascii_whitespace()) || !s.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let separator = s.bytes().any(|b| matches!(b, b'_' | b'-' | b'/' | b'.' | b':' | b'+' | b'$' | b'@'));
+    let mixed_case = s.bytes().any(|b| b.is_ascii_lowercase()) && s.bytes().any(|b| b.is_ascii_uppercase());
+    (separator || mixed_case).then_some(s)
+}
+
+/// Case-insensitive substring match without per-document allocations for ASCII identifiers.
+pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        let (hay, needle) = (haystack.as_bytes(), needle.as_bytes());
+        return hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+    }
+    let needle = needle.to_lowercase();
+    haystack.to_lowercase().contains(&needle)
+}
+
 impl Entry {
     /// What one word adds to the score.
     fn score_word(&self, word: &str) -> u32 {
@@ -998,6 +1032,25 @@ impl Entry {
             return 3;
         }
         u32::from(has_word(&self.id.to_lowercase(), word) || self.texts().filter(|(k, _)| *k != "title").any(|(_, t)| has_word(&t.to_lowercase(), word)))
+    }
+
+    /// Exact identifier/symbol boost when this entry names `needle` (ASCII case-insensitive substring): the ID weighs
+    /// most, then the title, then any other text, target, path, pin path/symbol or link text.
+    fn identifier_boost(&self, needle: &str) -> u32 {
+        if contains_ignore_case(&self.id, needle) {
+            return IDENTIFIER_ID_BOOST;
+        }
+        if contains_ignore_case(self.title(), needle) {
+            return IDENTIFIER_TITLE_BOOST;
+        }
+        let field = |s: &str| !s.is_empty() && contains_ignore_case(s, needle);
+        let checks = self.texts().any(|(k, t)| k != "title" && field(t))
+            || self.path.as_deref().is_some_and(field)
+            || self.targets.iter().any(|t| field(t))
+            || self.pins().any(|p| ["path", "symbol"].iter().any(|k| p.get(*k).and_then(Value::as_str).is_some_and(field)))
+            || self.links().any(|l| ["target", "note"].iter().any(|k| l.get(*k).and_then(Value::as_str).is_some_and(field)))
+            || self.pinned_paths().any(|p| contains_ignore_case(p, needle));
+        if checks { IDENTIFIER_FIELD_BOOST } else { 0 }
     }
 }
 
@@ -1034,20 +1087,6 @@ fn ident_runs(lower: &str, mut f: impl FnMut(&[u8])) {
             f(trimmed);
         }
     }
-}
-
-/// Tokenize a search query preserving hyphenated/underscored identifiers (`FND-081361`, `TASK-083132`,
-/// `ossl_ed448_pubkey_verify`) alongside regular words (>= 3 chars), lowercased and deduplicated in order.
-pub fn search_tokens(raw: &str) -> Vec<String> {
-    let norm = raw.to_lowercase();
-    let mut out: Vec<String> = Vec::new();
-    for raw_tok in norm.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')) {
-        let tok = raw_tok.trim_matches(|c| c == '-' || c == '_');
-        if tok.chars().count() >= 3 && !out.iter().any(|x| x == tok) {
-            out.push(tok.to_owned());
-        }
-    }
-    out
 }
 
 /// Intersect sorted posting lists starting from the shortest list.
@@ -1218,5 +1257,34 @@ impl DupIndex {
             }
         }
         found.into_iter().map(|(i, (best, dup))| (i, best, dup)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{contains_ignore_case, identifier_query};
+
+    #[test]
+    fn identifier_queries_are_single_identifier_like_tokens() {
+        assert_eq!(identifier_query(" r_chain_pre_coord "), Some("r_chain_pre_coord"));
+        assert_eq!(identifier_query("`WCP_CONSTANT_SUM`"), Some("WCP_CONSTANT_SUM"));
+        assert_eq!(identifier_query("\"MemPoolAccept\""), Some("MemPoolAccept"));
+        assert_eq!(identifier_query("src/script/interpreter.cpp"), Some("src/script/interpreter.cpp"));
+        assert_eq!(identifier_query("TASK-042059"), Some("TASK-042059"));
+        assert_eq!(identifier_query("chain sum counter"), None);
+        assert_eq!(identifier_query("signer"), None);
+        assert_eq!(identifier_query("ab"), None);
+        assert_eq!(identifier_query("*"), None);
+        assert_eq!(identifier_query("naïve_field"), None);
+        assert_eq!(identifier_query(""), None);
+    }
+
+    #[test]
+    fn contains_ignore_case_is_case_fold_without_allocating_for_ascii() {
+        assert!(contains_ignore_case("calls R_CHAIN_PRE_COORD here", "r_chain_pre_coord"));
+        assert!(contains_ignore_case("src/script/interpreter.cpp", "SRC/SCRIPT/INTERPRETER.CPP"));
+        assert!(contains_ignore_case("abc", "abc") && !contains_ignore_case("ab", "abc"));
+        assert!(!contains_ignore_case("chain_pre_coord", "r_chain_pre_coord"));
+        assert!(contains_ignore_case("é", ""));
     }
 }
