@@ -52,7 +52,7 @@ that fails goes back to the release before by itself. By hand: `sudo shrincs-rel
 
 | Unit | What |
 |---|---|
-| `shrincs-api.service` | `bin/shrincs-api` on `0.0.0.0:$API_PORT`. `ExecStartPre` = `hostctl fetch-secrets` writes `/run/shrincs/api-secrets.env` (tmpfs, 0600, removed on stop). Hardened: `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, `ReadWritePaths=/var/lib/shrincs` only, empty capability set, `MemoryMax=12G`, `Restart=always` |
+| `shrincs-api.service` | `bin/shrincs-api` on `0.0.0.0:$API_PORT`. `ExecStartPre` = `hostctl fetch-secrets` writes `/run/shrincs/api-secrets.env` (tmpfs, 0600, removed once the service has started). Hardened: `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, `ReadWritePaths=/var/lib/shrincs` only, empty capability set, `MemoryMax=24G`, `Restart=always` |
 | `litestream.service` | `litestream replicate`, 60 s sync to `s3://$BACKUP_BUCKET/backups/web-wal/` |
 | `shrincs-snapshot.timer/.service` | every 15 min: `VACUUM INTO` + `integrity_check` + zstd → `s3://$BACKUP_BUCKET/backups/web-snapshots/YYYY/MM/DD/api-<ts>.sqlite.zst` with a 30-day Governance Object Lock, `If-None-Match: *` |
 | `shrincs-export.timer/.service` | every 15 min (offset 7 min): `shrincs-api ctl export` writes the files, `hostctl export` sends them → `s3://$SITE_BUCKET/data/api/<kind>-<sha256>.json` (immutable), then `data/api-manifest.json` last |
@@ -107,9 +107,11 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 ### API worker and shutdown alarms
 
 `shrincs-api.service` writes to the systemd journal. **Check delivery first:** the stock host provisions
-`/<name_prefix>/api-host` and grants the instance role log writes, but does not install a journal forwarder.
-Configure the host log collector to follow `_SYSTEMD_UNIT=shrincs-api.service` across restarts and send the
-two markers below to that group through the API proxy. Send only the marker, keeping error details local.
+`/<name_prefix>/api-host` and grants the instance role log writes. `modules/web-host/cloud-init.yaml.tftpl` installs
+`/usr/local/sbin/shrincs-alert-shipper` (`shrincs-alert-shipper.service`), which follows `_SYSTEMD_UNIT=shrincs-api.service`
+across restarts and ships only the four sanitized markers watched by CloudWatch metric filters to that group through the
+egress proxy, keeping all error details local: `ALERT api-worker-failed`, `ALERT api-shutdown-failed`,
+`ALERT auto-review-failed`, and `ALERT auto-review-budget-exhausted`.
 For example, with Fluent Bit's systemd input and a writable cursor directory (substitute the actual prefix):
 
 ```ini
@@ -122,7 +124,7 @@ For example, with Fluent Bit's systemd input and a writable cursor directory (su
 [FILTER]
     Name grep
     Match api.alert
-    Regex MESSAGE ^ALERT api-(worker-failed |shutdown-failed:)
+    Regex MESSAGE ^ALERT (api-worker-failed|api-shutdown-failed|auto-review-failed|auto-review-budget-exhausted)([ :]|$)
 [FILTER]
     Name modify
     Match api.alert
@@ -133,6 +135,16 @@ For example, with Fluent Bit's systemd input and a writable cursor directory (su
     Match api.alert
     Condition Key_value_matches MESSAGE ^ALERT api-shutdown-failed
     Set marker ALERT api-shutdown-failed
+[FILTER]
+    Name modify
+    Match api.alert
+    Condition Key_value_matches MESSAGE ^ALERT auto-review-failed
+    Set marker ALERT auto-review-failed
+[FILTER]
+    Name modify
+    Match api.alert
+    Condition Key_value_matches MESSAGE ^ALERT auto-review-budget-exhausted
+    Set marker ALERT auto-review-budget-exhausted
 [OUTPUT]
     Name cloudwatch_logs
     Match api.alert
@@ -143,9 +155,9 @@ For example, with Fluent Bit's systemd input and a writable cursor directory (su
     auto_create_group false
 ```
 
-Compare a new journal occurrence with the corresponding log event and `Shrincs/Api` metric (`ApiWorkerFailed`
-or `ApiShutdownFailed`). One event in five minutes trips the matching SNS alarm; missing data does not. Until verified,
-monitor directly with `journalctl -fu shrincs-api -g 'ALERT api-(worker|shutdown)-failed'`.
+Compare a new journal occurrence with the corresponding log event and `Shrincs/Api` (`ApiWorkerFailed`,
+`ApiShutdownFailed`) or `Shrincs/AutoReview` (`auto-review-failed`, `auto-review-budget-exhausted`) metric. Until
+verified, monitor directly with `journalctl -fu shrincs-api -g 'ALERT (api-(worker|shutdown)-failed|auto-review-(failed|budget-exhausted))'`.
 
 - `ALERT api-worker-failed`: inspect `stage` and `error`. For `sweep`, check SQLite locks, disk space and the
   last policy import; verify overdue leases expire after the next 30-second pass. Dispatch still runs and

@@ -43,7 +43,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
     expect(Number(variableDefault(mbVars, "broker_reserved_concurrency"))).toBeGreaterThanOrEqual(1);
     expect(Number(variableDefault(mbVars, "translator_reserved_concurrency"))).toBeGreaterThanOrEqual(1);
     expect(Number(variableDefault(mbVars, "sync_reserved_concurrency"))).toBeGreaterThanOrEqual(1);
-    for (const fn of ["broker_mirror", "mirror_webhook", "mirror_translator", "mirror_sync"]) {
+    for (const fn of ["broker_mirror_translator", "broker_mirror_sync", "mirror_webhook", "mirror_translator", "mirror_sync"]) {
       expect(block("modules/mirror-bridge/main.tf", "aws_lambda_function", fn), fn).toMatch(/reserved_concurrent_executions\s*=\s*var\./);
     }
     expect(mbMain).not.toMatch(/reserved_concurrent_executions\s*=\s*-1/);
@@ -89,7 +89,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
       1 + // reconciler
       1 + // sweeper
       brokerTotal +
-      Number(variableDefault(mbVars, "broker_reserved_concurrency")) +
+      2 * Number(variableDefault(mbVars, "broker_reserved_concurrency")) + // translator and sync brokers
       Number(variableDefault(mbVars, "webhook_reserved_concurrency")) +
       Number(variableDefault(mbVars, "translator_reserved_concurrency")) +
       Number(variableDefault(mbVars, "sync_reserved_concurrency"));
@@ -104,7 +104,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
     const optional =
       (1 + 5 + 1) + 1 + // runner-fleet, orchestrator
       ["dispatcher", "collector", "webhost", "orchestrator"].reduce((sum, name) => sum + reservedFor(name), 0) +
-      ["broker", "webhook", "translator", "sync"].reduce((sum, k) => sum + Number(variableDefault(mbVars, `${k}_reserved_concurrency`)), 0);
+      ["broker", "broker", "webhook", "translator", "sync"].reduce((sum, k) => sum + Number(variableDefault(mbVars, `${k}_reserved_concurrency`)), 0);
     expect(ACCOUNT_LIMIT - (totalReserved - optional)).toBeGreaterThanOrEqual(HYGIENE_PEAK);
   });
 });
@@ -155,7 +155,7 @@ describe("mirror-reconciler-15m EventBridge wiring", () => {
 });
 
 describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G cgroup", () => {
-  it("configures bounded Squid logrotate and StatusCheckFailed_System auto-recover on egress-proxy", () => {
+  it("configures bounded Squid logrotate, LimitNOFILE drop-in, fwupd mask and StatusCheckFailed_System auto-recover on egress-proxy", () => {
     const ci = read(join(INFRA, "modules/egress-proxy/cloud-init.yaml.tftpl"));
     expect(ci).toContain("path: /etc/logrotate.d/squid");
     expect(ci).toContain("su proxy proxy");
@@ -163,6 +163,10 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(ci).toContain("rotate 7");
     expect(ci).toContain("compress");
     expect(ci).toContain("/usr/sbin/squid -k rotate");
+    expect(ci).toContain("path: /etc/systemd/system/squid.service.d/10-limit-nofile.conf");
+    expect(ci).toContain("LimitNOFILE=16384");
+    expect(ci).toContain("systemctl daemon-reload");
+    expect(ci).toContain("systemctl mask fwupd-refresh.timer fwupd-refresh.service");
 
     const alarm = block("modules/egress-proxy/main.tf", "aws_cloudwatch_metric_alarm", "proxy_recover");
     expect(alarm).toMatch(/metric_name\s*=\s*"StatusCheckFailed_System"/);
@@ -170,18 +174,35 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(alarm).toMatch(/alarm_actions\s*=\s*\["arn:aws:automate:\$\{var\.region\}:ec2:recover"\]/);
   });
 
-  it("sets shrincs-api.service MemoryMax=24G and wires sanitized journal ALERT shipping in web-host cloud-init", () => {
+  it("sets shrincs-api.service MemoryMax=24G, masks fwupd-refresh, bounds edge-not-found logs, and wires all four sanitized journal ALERT markers", () => {
     const unit = read(join(INFRA, "host/systemd/shrincs-api.service"));
     expect(unit).toMatch(/^MemoryMax=24G$/m);
 
     const ci = read(join(INFRA, "modules/web-host/cloud-init.yaml.tftpl"));
+    expect(ci).toContain("systemctl mask fwupd-refresh.timer fwupd-refresh.service");
     expect(ci).toContain("path: /usr/local/sbin/shrincs-alert-shipper");
     expect(ci).toContain("path: /etc/systemd/system/shrincs-alert-shipper.service");
     expect(ci).toContain("_SYSTEMD_UNIT=shrincs-api.service");
-    expect(ci).toContain("^ALERT api-(worker-failed |shutdown-failed:)");
+    expect(ci).toContain("^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)");
     expect(ci).toContain("ALERT api-worker-failed");
     expect(ci).toContain("ALERT api-shutdown-failed");
+    expect(ci).toContain("ALERT auto-review-failed");
+    expect(ci).toContain("ALERT auto-review-budget-exhausted");
     expect(ci).toContain("shrincs-alert-shipper.service");
+
+    const edgeLogs = block("modules/web-host/main.tf", "aws_cloudwatch_log_group", "edge_not_found");
+    expect(edgeLogs).toMatch(/name\s*=\s*"\/aws\/lambda\/us-east-1\.\$\{local\.edge_nf_fn\}"/);
+    expect(edgeLogs).toMatch(/retention_in_days\s*=\s*var\.lambda_log_retention_days/);
+
+    const budget = block("modules/observability/main.tf", "aws_budgets_budget", "bedrock");
+    for (const sku of [
+      "Amazon Bedrock",
+      "Amazon Bedrock Service",
+      "Claude Opus 5.5 (Amazon Bedrock Edition)",
+      "Claude Sonnet 5.5 (Amazon Bedrock Edition)",
+    ]) {
+      expect(budget).toContain(`"${sku}"`);
+    }
 
     // Extract the embedded Python script and syntax-check it when python3 is available.
     const m = /path: \/usr\/local\/sbin\/shrincs-alert-shipper\n[\s\S]*?content: \|\n([\s\S]*?)\n  - path: \/etc\/systemd\/system\/shrincs-alert-shipper\.service/.exec(ci);
@@ -199,5 +220,28 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     const installScript = read(join(INFRA, "modules/web-host/install-release.sh.tftpl"));
     const approxGzipBytes = gzipSync(Buffer.from(ci + bootScripts + installScript, "utf8")).length;
     expect(approxGzipBytes).toBeLessThan(12_000);
+  });
+
+  it("pins large public API endpoints to a 60s gzip-only CloudFront cache policy and enables additional CloudFront metrics", () => {
+    const web = read(join(INFRA, "modules/web-host/main.tf"));
+    const apiPublic = block("modules/web-host/main.tf", "aws_cloudfront_cache_policy", "api_public");
+    expect(apiPublic).toMatch(/enable_accept_encoding_gzip\s*=\s*true/);
+    expect(apiPublic).toMatch(/enable_accept_encoding_brotli\s*=\s*false/);
+
+    const apiLarge = block("modules/web-host/main.tf", "aws_cloudfront_cache_policy", "api_large");
+    expect(apiLarge).toMatch(/min_ttl\s*=\s*60\b/);
+    expect(apiLarge).toMatch(/default_ttl\s*=\s*60\b/);
+    expect(apiLarge).toMatch(/max_ttl\s*=\s*60\b/);
+    expect(apiLarge).toMatch(/enable_accept_encoding_gzip\s*=\s*true/);
+    expect(apiLarge).toMatch(/enable_accept_encoding_brotli\s*=\s*false/);
+
+    for (const path of ["/api/v1/snapshot", "/api/v1/board", "/api/v1/designations"]) {
+      expect(web).toContain(`"${path}"`);
+    }
+    expect(web).toContain("contains(local.public_large_api_paths, ordered_cache_behavior.value) ? aws_cloudfront_cache_policy.api_large.id : aws_cloudfront_cache_policy.api_public.id");
+
+    const monitoring = block("modules/web-host/main.tf", "aws_cloudfront_monitoring_subscription", "site");
+    expect(monitoring).toMatch(/distribution_id\s*=\s*aws_cloudfront_distribution\.site\.id/);
+    expect(monitoring).toMatch(/monitoring_subscription\s*\{[\s\S]*realtime_metrics_subscription_config\s*\{[\s\S]*realtime_metrics_subscription_status\s*=\s*"Enabled"/);
   });
 });

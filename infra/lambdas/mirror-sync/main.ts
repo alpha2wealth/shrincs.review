@@ -5,7 +5,9 @@
  * Responsibilities:
  *  1. Stream the latest `shrincs.review` main tarball from codeload.github.com into `/tmp`, materializing only
  *     `config/mirrors.yaml`, `baseline/`, `governance/`, `policy/`, and `findings/` (tar-bomb bounded).
- *  2. Fetch the live public snapshot (`GET /api/v1/snapshot`) for authoritative designations and reviewer tiers.
+ *  2. Fetch authoritative designations, reviewer tiers and review-lease dates from the lightweight API routes
+ *     (`/api/v1/designations`, `/internal/people`, `/api/v1/leases?include_grace=1`) instead of the full snapshot;
+ *     fall back to `GET /api/v1/snapshot` only when a lightweight route is missing (404).
  *  3. Mint per-mirror GitHub App installation tokens via `shrincs-review-broker-mirror` (Protocol F4).
  *  4. Reconcile existing mirror issues (close held/non-accepted issues, refresh drifted severities/bodies, reopen if
  *     re-confirmed) and publish pending `accepted` findings within a rate-limit-safe per-run budget.
@@ -21,7 +23,6 @@ import {
   collectAcceptedFindingsFromSnapshot,
   createGitHubMirrorAdapter,
   loadActivePins,
-  type PublicSnapshotData,
 } from "../../mirror-worker/src/runtime.ts";
 import { persistMirrorSyncState, type DdbStateClient } from "../../mirror-worker/src/state.ts";
 import { runMirrorSyncCycle, type MirrorSyncSummary } from "../../mirror-worker/src/sync.ts";
@@ -31,6 +32,7 @@ import { makeLogger, readEnv, type Logger } from "../lib/env.ts";
 import type { FunctionInvoker, SecretStore } from "../lib/ports.ts";
 import { DEFAULT_TAR_LIMITS, extractTarGz } from "../lib/tar.ts";
 import { makeAwsDdbStateClient } from "./ddb.ts";
+import { fetchMirrorSnapshot } from "./snapshot-source.ts";
 
 export const REQUIRED_ENV = [
   "AWS_REGION",
@@ -145,6 +147,38 @@ export interface MirrorSyncLambdaDeps {
   repoRootOverride?: string;
 }
 
+/** The broker failure carries the real GitHub error only in its payload; keep it in the per-mirror message. */
+export function describeBrokerTokenError(mirrorRepo: string, err: unknown): Error {
+  const base = err instanceof Error ? err.message : String(err);
+  const payload = err && typeof err === "object" && "payload" in err ? (err as { payload?: unknown }).payload : undefined;
+  const detail =
+    payload && typeof payload === "object" && typeof (payload as { errorMessage?: unknown }).errorMessage === "string"
+      ? (payload as { errorMessage: string }).errorMessage.trim()
+      : "";
+  const suffix = detail && !base.includes(detail) ? `${base}: ${detail}` : base;
+  return new Error(`mirror-sync: broker token mint failed for ${mirrorRepo}: ${suffix}`);
+}
+
+/** One structured error record with every failed mirror so partial runs are visible even though the Lambda succeeds. */
+export function logMirrorSyncErrors(
+  log: Logger,
+  runId: string,
+  trigger: string,
+  summary: Pick<MirrorSyncSummary, "errors">,
+): void {
+  if (summary.errors.length === 0) return;
+  log.error("ALERT mirror-sync-errors", {
+    runId,
+    trigger,
+    errorCount: summary.errors.length,
+    errors: summary.errors.map((e) => ({
+      mirrorKey: e.mirrorKey,
+      mirrorRepo: e.mirrorRepo,
+      message: e.message.slice(0, 500),
+    })),
+  });
+}
+
 export async function runMirrorSyncLambda(
   cfg: MirrorSyncLambdaConfig,
   event: MirrorSyncTriggerEvent | undefined,
@@ -183,11 +217,7 @@ export async function runMirrorSyncLambda(
     if (!mirrorsCfg) throw new Error("mirror-sync: config/mirrors.yaml not found in content repo");
     const pinsByKey = loadActivePins(repoRoot);
 
-    const snapUrl = `${cfg.taskApiBase}/api/v1/snapshot`;
-    log.info("fetching live snapshot", { runId, snapUrl });
-    const snapRes = await fetchFn(snapUrl, { headers: { "User-Agent": "shrincs-mirror-sync" } });
-    if (!snapRes.ok) throw new Error(`mirror-sync: GET ${snapUrl} failed (${snapRes.status})`);
-    const snapshot = (await snapRes.json()) as PublicSnapshotData;
+    const { snapshot, source: snapshotSource } = await fetchMirrorSnapshot(cfg, { fetchFn, secrets: deps.secrets, log }, runId);
 
     const acceptedFindings = collectAcceptedFindingsFromSnapshot(repoRoot, mirrorsCfg, snapshot);
     const internalHmacSecret = await deps.secrets.getString(cfg.internalHmacSecretArn);
@@ -196,10 +226,15 @@ export async function runMirrorSyncLambda(
     const getToken = async (mirrorRepo: string): Promise<string> => {
       const cached = tokenCache.get(mirrorRepo);
       if (cached) return cached;
-      const minted = await deps.invoker.invoke<{ token?: string }>(cfg.brokerFunctionName, {
-        action: "token",
-        repo: mirrorRepo,
-      });
+      let minted: { token?: string } | undefined;
+      try {
+        minted = await deps.invoker.invoke<{ token?: string }>(cfg.brokerFunctionName, {
+          action: "token",
+          repo: mirrorRepo,
+        });
+      } catch (err) {
+        throw describeBrokerTokenError(mirrorRepo, err);
+      }
       if (!minted?.token) throw new Error(`mirror-sync: broker minted no token for ${mirrorRepo}`);
       tokenCache.set(mirrorRepo, minted.token);
       return minted.token;
@@ -241,6 +276,7 @@ export async function runMirrorSyncLambda(
     log.info("mirror-sync complete", {
       runId,
       trigger: parsed.trigger,
+      snapshotSource,
       mirrorsProcessed: summary.mirrorsProcessed,
       published: summary.published.length,
       reconciledClosed: summary.reconciledClosed.length,
@@ -252,6 +288,7 @@ export async function runMirrorSyncLambda(
       errors: summary.errors.length,
       findingItemsWritten,
     });
+    logMirrorSyncErrors(log, runId, parsed.trigger, summary);
 
     return { runId, summary, findingItemsWritten };
   } finally {
