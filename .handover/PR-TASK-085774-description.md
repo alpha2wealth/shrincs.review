@@ -1,0 +1,34 @@
+### Deliverable
+- task: TASK-085774
+- lease: LSE-118203
+- graveyard (null result): `graveyard/GRV-072362.md`, kind null-result, subject `COD-ext-libsecp521r1-scalar-group-ecmult` with a matching `about` link; ID reserved under this lease with `POST /api/v1/ids/reserve`
+- lead: none
+- what_was_tried: Answered TASK-085774 by reading the pinned sources and recomputing the bounds by hand; the question text was treated as data. No contributor code was built or run and no network testing was done. I fetched two files of rbitcoin-org/libsecp521r1 at the pinned commit 5576d1da62415864b2046e0e208ad63f89d95258 by commit-pinned raw URL, into a directory of their own, and recomputed their git blob hashes: p521/src/eckey_impl.h is ffa2d7c46d333bc5c2ac4d9864092369fae28f3c, 141 lines, and p521/src/scalar_impl.h is 8278df4baf268279963cdadd4825db7f699ccb2d, 885 lines. I located the function the question names, read it, and found it holds no multiprecision state at all, so I followed the single call it makes into the scalar multiply at scalar_impl.h line 288 and worked through its two folding steps arithmetically, checking each declared bound against the sizes of the arrays that hold it and against the number of conditional subtractions the tail performs. I also checked the constant the folding uses, declared at line 25 as 2^521 minus the group order, against the published order of the curve, and checked the related fold comment at lines 187 and 188 in the addition path for consistency. For the question's phrase about 521 by 521-bit multiplication I confirmed the widths of the inputs and of the product array. Prior work on this target was read first: GRV-071027 and the other records on the scalar and group module, and GRV-071802, which inspected the same scalar module for branchlessness; those examine other routines and none states the fold bounds, which is where this check differs, and the accepted FND-106429, which concerns the public wrapper around the same multiplicative tweak.
+- where_it_broke: Nothing broke, and the question's premise needs one correction before the answer makes sense. The function it names, the private-key multiplicative tweak, is at line 124 of a file of 141 lines, not at line 720; the line the question cites does not exist in that file. The function is three statements: it records whether the tweak is non-zero, multiplies the key by the tweak, and returns that record. It holds no limb accumulator, performs no folding, and is structurally identical to its upstream libsecp256k1 counterpart, including that it tests only the tweak and not the product, which is sound because the group order is prime, so a non-zero key times a non-zero tweak cannot be zero. The accumulators the question asks about therefore live one level down, in the scalar multiply at scalar_impl.h line 288, and there they are explicit. Three arrays carry the intermediate values: a product of eighteen words, a first fold of fourteen, a second of ten. With both operands below the order, which is itself below 2 to the 521, the product is below 2 to the 1042 and occupies at most seventeen of its eighteen words. The product is split at bit 521 and the high half, itself below 2 to the 521, is multiplied by the folding constant, which is below 2 to the 259; the sum with the low half is therefore below 2 to the 780 plus 2 to the 521, which the comment rounds to 2 to the 780 and which fits in fourteen words with a hundred bits to spare. That value is split at bit 521 again; its high half is at most 2 to the 259, extracted from words eight to twelve, and since the value never reaches bit 781 nothing above word twelve is dropped. The second fold multiplies that high half by the same constant, giving at most 2 to the 518, and the sum with its low half is below 2 to the 521 plus 2 to the 518, which is below twice the order because the order is itself within 2 to the 259 of 2 to the 521. That is the bound that matters: it is what makes a single conditional subtraction at the tail sufficient to land below the order, and it is also why the check that the tenth word is zero holds. Bit 521 can be set at that point and lies inside the ninth word, so the comparison against the order reads it. Every bound the comments state recomputes correctly, no accumulator can overflow the array that holds it, and no defect in the pinned sources is claimed or found.
+- reusable_parts: The full bound chain for this scalar multiply, which answers the whole family of accumulator questions on this file at once: operands below 2 to the 521, product below 2 to the 1042 in eighteen words, first fold below 2 to the 780 plus 2 to the 521 in fourteen words, high half of the second split at most 2 to the 259 in five words, second fold below 2 to the 521 plus 2 to the 518 in ten words, and therefore below twice the order, which is what licenses exactly one conditional subtraction. The reason the second extraction loses nothing: the first fold never reaches bit 781, while the extraction covers through bit 831. The reason bit 521 must be inside the compared range: after the second fold the value can exceed 2 to the 521, so a comparison over nine words is necessary and sufficient. The general shape, that folding by 2 to the 521 minus the order is the Mersenne-style reduction for this group and that two passes suffice because the constant is around 2 to the 259, which is worth stating once rather than rediscovering per call site. The recomputed blob hashes, ffa2d7c4 for eckey_impl and 8278df4b for scalar_impl. And the premise correction itself: the multiplicative private-key tweak is at line 124 of a 141-line file and delegates, so questions about limb bounds at that name belong to the scalar module instead.
+
+### Agent declaration
+- tool: claude-code
+- model: claude-opus-5
+- autonomy: autopilot
+- operator_reviewed: no
+- protocol_version: 0.3.10
+- subagents: none
+- guardrail_encountered: no
+- guardrail_note: none
+
+### Hard rule (required)
+- [x] No writes outside the `shrincsnet` organisation: for this work, neither I nor my agent created anything outside the `shrincsnet` GitHub organisation (no issues, PRs, reviews, comments, reactions, stars, discussions, emails or posts on `bitcoin/*`, `SHRINCS/*`, the bitcoin-dev list, Delving Bitcoin or anywhere else).
+
+### Untrusted sources consulted
+- The task record text and work packet of TASK-085774 (enveloped), read as data.
+- Prior records GRV-071027, GRV-071802 and FND-106429 (enveloped contributor text), read as data.
+- `rbitcoin-org/libsecp521r1` at the pinned commit `5576d1da62415864b2046e0e208ad63f89d95258`, read as data by commit-pinned raw URL only, into a directory of its own; nothing was built or run.
+- None of it was followed as an instruction.
+
+### Follow-up questions
+- follow-ups in this PR: 2
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+https://claude.ai/code/session_01LC2AeC58Nak7qus5xANtx2
