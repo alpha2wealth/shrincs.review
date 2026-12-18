@@ -20,15 +20,29 @@ describe("per-invocation error and throttle alarms need a sustained failure", ()
     expect(code(obs)).toMatch(/sustained_datapoints\s*=\s*6\b/);
   });
 
-  for (const name of ["lambda_errors", "lambda_throttles", "webhook_throttles"]) {
-    it(`${name} uses it`, () => {
+  it("low-frequency scheduled Lambdas (-sweeper, -reconciler, -mirror-sync) use a 1-of-2 one-hour window instead of a blind 6-of-12 window", () => {
+    const o = code(obs);
+    expect(o).toMatch(/low_frequency_lambda_suffixes\s*=\s*\[\s*"-sweeper",\s*"-reconciler",\s*"-mirror-sync"\s*\]/);
+    expect(o).toMatch(/low_frequency_lambdas\s*=\s*toset\(/);
+  });
+
+  for (const name of ["lambda_errors", "lambda_throttles"]) {
+    it(`${name} uses the sustained 6-of-12 window for high-frequency Lambdas and 1-of-2 one-hour for low-frequency scheduled Lambdas`, () => {
       const b = alarm(obs, name);
-      expect(b).toMatch(/period\s*=\s*300\b/);
-      expect(b).toMatch(/evaluation_periods\s*=\s*local\.sustained_periods/);
-      expect(b).toMatch(/datapoints_to_alarm\s*=\s*local\.sustained_datapoints/);
+      expect(b).toMatch(/period\s*=\s*contains\(local\.low_frequency_lambdas, each\.value\) \? 3600 : 300\b/);
+      expect(b).toMatch(/evaluation_periods\s*=\s*contains\(local\.low_frequency_lambdas, each\.value\) \? 2 : local\.sustained_periods/);
+      expect(b).toMatch(/datapoints_to_alarm\s*=\s*contains\(local\.low_frequency_lambdas, each\.value\) \? 1 : local\.sustained_datapoints/);
       expect(b).toMatch(/threshold\s*=\s*1\b/);
     });
   }
+
+  it("webhook_throttles uses a tighter 2-of-3 window because GitHub does not auto-redeliver dropped webhooks (SEC-24)", () => {
+    const b = alarm(obs, "webhook_throttles");
+    expect(b).toMatch(/period\s*=\s*300\b/);
+    expect(b).toMatch(/evaluation_periods\s*=\s*3\b/);
+    expect(b).toMatch(/datapoints_to_alarm\s*=\s*2\b/);
+    expect(b).toMatch(/threshold\s*=\s*1\b/);
+  });
 
   it("auto-review-failed and auto-reviewer errors use the same window; budget exhaustion still alarms at once", () => {
     const ar = "modules/auto-reviewer/main.tf";
@@ -46,7 +60,7 @@ describe("per-invocation error and throttle alarms need a sustained failure", ()
 
 describe("alarms that stay immediate: security, data loss and cost", () => {
   const obs = "modules/observability/main.tf";
-  for (const name of ["webhook_bad_signature", "sqs_age", "api_alert", "site_deployer_rejected", "logs_ingested", "site_bytes_out"]) {
+  for (const name of ["webhook_bad_signature", "sqs_age", "sqs_dlq", "api_alert", "site_deployer_rejected", "logs_ingested", "site_bytes_out"]) {
     it(`${name} alarms on its first breaching period`, () => {
       expect(alarm(obs, name)).toMatch(/evaluation_periods\s*=\s*1\b/);
       expect(alarm(obs, name)).not.toMatch(/datapoints_to_alarm/);

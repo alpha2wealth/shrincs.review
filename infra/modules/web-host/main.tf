@@ -17,7 +17,7 @@ locals {
   canonical  = var.site_hostnames[0]
   # 03 §2.3 A: dynamic routes go to the API host. /findings/FND-* is a fallback (origin group, below).
   # Exact unauthenticated public GET routes that return `Cache-Control: public, max-age=...` with no query/auth
-  # variance are edge-cached by CloudFront (obeying origin max-age up to 60s) to collapse concurrent fetches.
+  # variance are edge-cached by CloudFront to collapse concurrent fetches.
   public_cached_api_paths = [
     "/api/v1/snapshot",
     "/api/v1/status",
@@ -26,9 +26,18 @@ locals {
     "/api/v1/designations",
     "/api/v1/guardrails",
   ]
+  # Large payloads: /api/v1/snapshot (~20 MB gzipped, ~213 MB raw), /api/v1/board (~8 MB raw) and
+  # /api/v1/designations (~10 MB raw). Pinned to a 60s edge TTL so the origin's 30s stale-rebuild floor
+  # and the 15s in-process cache for board/designations do not pull them from the API every few seconds.
+  public_large_api_paths = [
+    "/api/v1/snapshot",
+    "/api/v1/board",
+    "/api/v1/designations",
+  ]
   api_paths = ["/api/*", "/auth/*", "/internal/*", "/healthz"]
   # 03 §2.3 A: content security policy for the site. The browser fetches same-origin data only.
-  site_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  site_csp           = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  permissions_policy = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
 
   lambda_arn          = "arn:aws:lambda:${var.region}:${local.account_id}:function"
   deployer_fn         = "${var.name_prefix}-site-deployer"
@@ -388,18 +397,44 @@ resource "aws_cloudfront_origin_request_policy" "api" {
   }
 }
 
-# Public read-only API endpoints (e.g. /api/v1/snapshot, /api/v1/status, /api/v1/queue) emit
+# Public read-only API endpoints (e.g. /api/v1/status, /api/v1/queue) emit
 # `Cache-Control: public, max-age=...` and are identical for every caller. Caching them at CloudFront
 # collapses concurrent swarm/site-build fetches to one origin read per edge POP per TTL and preserves
-# `Accept-Encoding: gzip` so the API serves pre-compressed bytes directly.
+# `Accept-Encoding: gzip` so the API serves pre-compressed bytes directly. The origin only encodes gzip
+# (not brotli), so brotli is disabled to avoid caching an uncompressed response under a separate br key.
 resource "aws_cloudfront_cache_policy" "api_public" {
   name        = "${var.name_prefix}-api-public-60s"
-  comment     = "Honor origin Cache-Control (up to 60s) with gzip/brotli for public read-only API endpoints"
+  comment     = "Honor origin Cache-Control (up to 60s) with gzip for public read-only API endpoints"
   min_ttl     = 0
   default_ttl = 0
   max_ttl     = 60
   parameters_in_cache_key_and_forwarded_to_origin {
-    enable_accept_encoding_brotli = true
+    enable_accept_encoding_brotli = false
+    enable_accept_encoding_gzip   = true
+    cookies_config {
+      cookie_behavior = "none"
+    }
+    headers_config {
+      header_behavior = "none"
+    }
+    query_strings_config {
+      query_string_behavior = "none"
+    }
+  }
+}
+
+# Large public reads can be 10-200 MB per fetch and cannot afford the origin's short changing max-age
+# (snapshot drops to 30s while its worker rebuilds; board/designations emit 15s). Pin min_ttl = max_ttl
+# = 60s so every POP coalesces to at most one origin fetch per minute (4xx/5xx responses use CloudFront's
+# separate error-caching TTL, default 10s). ETag and Vary: Accept-Encoding pass through unchanged.
+resource "aws_cloudfront_cache_policy" "api_large" {
+  name        = "${var.name_prefix}-api-large-60s"
+  comment     = "Pin large public reads (snapshot, board, designations) to 60s edge TTL with gzip"
+  min_ttl     = 60
+  default_ttl = 60
+  max_ttl     = 60
+  parameters_in_cache_key_and_forwarded_to_origin {
+    enable_accept_encoding_brotli = false
     enable_accept_encoding_gzip   = true
     cookies_config {
       cookie_behavior = "none"
@@ -469,8 +504,8 @@ resource "aws_cloudfront_response_headers_policy" "site" {
       override = true
     }
     strict_transport_security {
-      access_control_max_age_sec = var.hsts_max_age_seconds # short max-age, no preload until stable (03 §2.3 G)
-      include_subdomains         = false
+      access_control_max_age_sec = var.hsts_max_age_seconds
+      include_subdomains         = var.hsts_include_subdomains
       preload                    = false
       override                   = true
     }
@@ -483,13 +518,22 @@ resource "aws_cloudfront_response_headers_policy" "site" {
       override        = true
     }
   }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
+    }
+  }
 }
 
-resource "aws_cloudfront_response_headers_policy" "artifacts" {
-  name = "${var.name_prefix}-artifacts-headers"
+# Dedicated policy for /api/* and /auth/* behaviors so CloudFront preserves `no-referrer`
+# (instead of downgrading to strict-origin-when-cross-origin, SEC-22).
+resource "aws_cloudfront_response_headers_policy" "api" {
+  name = "${var.name_prefix}-api-headers"
   security_headers_config {
     content_security_policy {
-      content_security_policy = "sandbox"
+      content_security_policy = local.site_csp
       override                = true
     }
     content_type_options {
@@ -497,9 +541,58 @@ resource "aws_cloudfront_response_headers_policy" "artifacts" {
     }
     strict_transport_security {
       access_control_max_age_sec = var.hsts_max_age_seconds
-      include_subdomains         = false
+      include_subdomains         = var.hsts_include_subdomains
       preload                    = false
       override                   = true
+    }
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+  }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
+    }
+  }
+}
+
+resource "aws_cloudfront_response_headers_policy" "artifacts" {
+  name = "${var.name_prefix}-artifacts-headers"
+  security_headers_config {
+    content_security_policy {
+      content_security_policy = "sandbox; frame-ancestors 'none'"
+      override                = true
+    }
+    content_type_options {
+      override = true
+    }
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+    strict_transport_security {
+      access_control_max_age_sec = var.hsts_max_age_seconds
+      include_subdomains         = var.hsts_include_subdomains
+      preload                    = false
+      override                   = true
+    }
+  }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
     }
   }
 }
@@ -735,6 +828,27 @@ resource "aws_wafv2_web_acl" "site" {
     }
   }
 
+  # Catch-all per-IP rate limit covering default /* paths to cap cache-busting 404 floods
+  # hitting edge-not-found Lambda@Edge (SEC-21).
+  rule {
+    name     = "rate-limit-default"
+    priority = 80
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 3000
+        aggregate_key_type = "IP"
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-default"
+      sampled_requests_enabled   = true
+    }
+  }
+
   visibility_config {
     cloudwatch_metrics_enabled = true
     metric_name                = "${var.name_prefix}-site-waf"
@@ -742,6 +856,52 @@ resource "aws_wafv2_web_acl" "site" {
   }
 
   tags = { "shrincs:role" = "web" }
+
+  lifecycle {
+    precondition {
+      condition     = var.region == "us-east-1"
+      error_message = "CloudFront WAFv2 WebACLs must be created in us-east-1."
+    }
+  }
+}
+
+# Per-IP rate-limiting WAFv2 WebACL for the untrusted artifacts host (T-30 / SEC-21).
+resource "aws_wafv2_web_acl" "artifacts" {
+  count       = var.enable_artifacts_waf ? 1 : 0
+  name        = "${var.name_prefix}-artifacts-waf"
+  description = "CloudFront WAF for ${var.artifacts_hostname}: per-IP download rate limit (T-30)"
+  scope       = "CLOUDFRONT"
+
+  default_action {
+    allow {}
+  }
+
+  rule {
+    name     = "rate-limit-artifacts"
+    priority = 10
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 1000
+        aggregate_key_type = "IP"
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-artifacts"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  visibility_config {
+    cloudwatch_metrics_enabled = true
+    metric_name                = "${var.name_prefix}-artifacts-waf"
+    sampled_requests_enabled   = true
+  }
+
+  tags = { "shrincs:role" = "artifacts" }
 
   lifecycle {
     precondition {
@@ -865,9 +1025,9 @@ resource "aws_cloudfront_distribution" "site" {
       viewer_protocol_policy     = "https-only"
       allowed_methods            = ["GET", "HEAD"]
       cached_methods             = ["GET", "HEAD"]
-      cache_policy_id            = aws_cloudfront_cache_policy.api_public.id
+      cache_policy_id            = contains(local.public_large_api_paths, ordered_cache_behavior.value) ? aws_cloudfront_cache_policy.api_large.id : aws_cloudfront_cache_policy.api_public.id
       origin_request_policy_id   = aws_cloudfront_origin_request_policy.api_public.id
-      response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+      response_headers_policy_id = aws_cloudfront_response_headers_policy.api.id
       compress                   = true
     }
   }
@@ -882,7 +1042,7 @@ resource "aws_cloudfront_distribution" "site" {
       cached_methods             = ["GET", "HEAD"]
       cache_policy_id            = data.aws_cloudfront_cache_policy.disabled.id
       origin_request_policy_id   = aws_cloudfront_origin_request_policy.api.id
-      response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+      response_headers_policy_id = aws_cloudfront_response_headers_policy.api.id
       compress                   = true
     }
   }
@@ -902,6 +1062,17 @@ resource "aws_cloudfront_distribution" "site" {
   tags = { "shrincs:role" = "web" }
 }
 
+# Publish CloudFront additional metrics to CloudWatch: OriginLatency, CacheHitRate and the
+# 502/503/504ErrorRate breakdown (standard metrics do not expose these).
+resource "aws_cloudfront_monitoring_subscription" "site" {
+  distribution_id = aws_cloudfront_distribution.site.id
+  monitoring_subscription {
+    realtime_metrics_subscription_config {
+      realtime_metrics_subscription_status = "Enabled"
+    }
+  }
+}
+
 # Untrusted job logs, cookie-less. origin_path pins the distribution to the public logs/ prefix, so the
 # private releases/ prefix is never reachable through it (the bucket policy below says the same).
 resource "aws_cloudfront_distribution" "artifacts" {
@@ -910,6 +1081,7 @@ resource "aws_cloudfront_distribution" "artifacts" {
   aliases         = [var.artifacts_hostname]
   price_class     = var.price_class
   comment         = "${var.name_prefix} artifacts (untrusted, cookie-less)"
+  web_acl_id      = var.enable_artifacts_waf ? aws_wafv2_web_acl.artifacts[0].arn : null
 
   origin {
     origin_id                = "artifacts"
@@ -1303,6 +1475,11 @@ data "aws_iam_policy_document" "dlm_assume" {
       type        = "Service"
       identifiers = ["dlm.amazonaws.com"]
     }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
+    }
   }
 }
 
@@ -1471,6 +1648,14 @@ resource "aws_lambda_permission" "deployer_schedule" {
 locals {
   edge_nf_fn  = "${var.name_prefix}-edge-not-found"
   edge_nf_zip = "${var.lambda_dist_dir}/edge-not-found.zip"
+}
+
+# Lambda@Edge logs to /aws/lambda/us-east-1.<function> in each edge region where it runs. Manage the us-east-1
+# log group so its retention is bounded (the function cannot set one itself: Lambda@Edge creates it on first use).
+resource "aws_cloudwatch_log_group" "edge_not_found" {
+  name              = "/aws/lambda/us-east-1.${local.edge_nf_fn}"
+  retention_in_days = var.lambda_log_retention_days
+  tags              = { "shrincs:role" = "web" }
 }
 
 data "aws_iam_policy_document" "edge_assume" {

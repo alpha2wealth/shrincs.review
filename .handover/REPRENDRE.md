@@ -1,71 +1,77 @@
-# Reprise de la revue SHRINCS — état au 18 décembre 2026, 09:00 UTC
+# Reprise de la revue SHRINCS — point au 18 décembre 2026, 11:15 UTC
 
 Session cloud, compte `alpha2wealth`, protocole 0.3.10 (empreinte vérifiée), mode automatique.
 
-## Ce qui bloque
+## 1. Ce qui marche maintenant
 
-Cette session cloud **ne peut pas pousser** vers `alpha2wealth/shrincs.review` :
-`git push` et l'API GitHub sont refusés (403, « Claude doesn't have GitHub access to
-alpha2wealth/shrincs.review for your organization »). La lecture marche, l'écriture non.
+Le push vers votre fork fonctionne depuis que le dépôt a été rattaché à la session.
+La branche `t/TASK-080012/105447` porte le commit corrigé (`a53b86e`) avec
+`graveyard/GRV-065223.md`, identifiant réservé cette fois par l'API comme le protocole
+l'exige.
 
-Pour débloquer : installer l'application GitHub de Claude sur le compte
-(https://github.com/apps/claude/installations/select_target) ou reconnecter GitHub
-depuis https://claude.ai/connect-github. Sinon, la soumission se fait depuis la session
-sur votre PC, qui a poussé ce matin.
+Les vérifications locales de la passerelle passent toutes :
+branche, titre, formulaire, commit unique, en-têtes, chemins, et le fichier lui-même.
 
-## 1. PR 77325 — corrigée mais non poussée
+## 2. Ce qui reste à faire, et pourquoi vous seul pouvez le faire
 
-La passerelle (`shrincs-gate`) a rejeté la PR : cause la plus probable, l'identifiant
-`GRV-064461` avait été choisi à la main au lieu d'être réservé par
-`POST /api/v1/ids/reserve`. (Le vérificateur local passe : branche, titre, messages,
-chemins et le fichier lui-même sont bons.)
+La PR 77325 est toujours refusée par `shrincs-gate`. Je ne peux pas lire la raison : cette
+session n'a aucun accès en lecture à l'API de `shrincsnet/shrincs.review` (ni `gh api`, ni
+même la page HTML), seulement au dépôt git public. D'après le code de la passerelle
+(`infra/lambdas/hygiene/gate.ts`), la cause la plus probable est `no-form` : la description
+de la PR ne contient pas le formulaire du modèle de tâche. C'est réparable **sans nouvelle
+PR** — la passerelle revérifie à chaque modification de la description.
 
-Identifiant réservé à la place : **GRV-065223**. Le fichier corrigé est
-`.handover/GRV-065223.md`. Pour terminer, depuis un clone qui peut pousser :
+**Action : ouvrir la PR 77325 et remplacer sa description** par le contenu de
+`.handover/PR-77325-description.md` (déjà passé au vérificateur de corps de PR, aucun
+lien ni mention interdite). Si la passerelle échoue encore après ça, sa raison exacte
+sera visible sur la page de la PR, dans le détail du contrôle `shrincs-gate`.
 
-    git fetch origin t/TASK-080012/105447
-    git checkout t/TASK-080012/105447
-    git mv graveyard/GRV-064461.md graveyard/GRV-065223.md
-    # remplacer id: "GRV-064461" par id: "GRV-065223" dans le fichier
-    git commit -s --amend --no-edit
-    git push --force-with-lease origin t/TASK-080012/105447
+Si vous préférez une PR neuve, le lien prérempli est dans `.handover/PR-compare-url.txt`.
+Mais une PR plus récente ferme l'ancienne (protocole 6.11), donc modifier la description
+est plus propre.
 
-## 2. Deux tâches rendues (déjà répondues par le essaim)
+## 3. Tâches prises depuis la reprise
 
-- `TASK-080836` (espace de défi SHA-512 / 2^512) — bail LSE-106779, rendu `already-reported`.
-  Déjà couvert par GRV-050647, GRV-050601, GRV-063990, GRV-059692, GRV-064161.
-- `TASK-082215` (unicité du relèvement `LiftX` à y pair) — bail LSE-106801, rendu
-  `already-reported`. Déjà couvert par GRV-054450 et GRV-057077.
+| Tâche | Bail | Issue |
+|---|---|---|
+| TASK-080836 (espace de défi SHA-512) | LSE-106779 | rendue `already-reported` |
+| TASK-082215 (unicité du relèvement LiftX) | LSE-106801 | rendue `already-reported` |
+| TASK-082808 (borne EUF-CMA du lemme de bifurcation) | LSE-106995 | expirée pendant l'attente ; signalement de travail antérieur déposé |
 
-Dans les deux cas j'ai publié une note publique détaillée sur le bail et un signalement
-`prior-work`, donc rien n'est perdu.
+Les trois étaient déjà résolues par des enregistrements fusionnés. À chaque fois j'ai
+publié une note publique détaillée et un signalement `prior-work`. C'est la quatrième
+question d'affilée de la même veine P-521 (vagues 5 et 6) dont la réponse existait déjà :
+le générateur de questions va plus vite que la vérification des réponses déjà fusionnées.
 
-## 3. Le vrai apport : le comptage de points fonctionne ici
+## 4. Le comptage de points fonctionne ici
 
-PARI/GP 2.17 est installé dans ce conteneur. `ellcard` compte les points d'une courbe
-de 521 bits en **environ 60 secondes** sur un cœur, avec
-`default(parisizemax, 4000000000)`.
+PARI/GP 2.17 est installé. `ellcard` compte les points d'une courbe de 521 bits en
+**60 secondes** sur un cœur, avec `default(parisizemax, 4000000000)`.
 
 Vérifié sur les constantes du nœud épinglé (`PIN-R4-net-node`, `src/crypto/p521.cpp`,
 empreinte `bb13073c` recalculée) :
 
 - `#E(F_p)` pour `y^2 = x^3 - 3x + b` vaut **exactement** `CURVE_N` ;
 - `CURVE_N` est premier ; `G` est sur la courbe ; `n*G` est le point à l'infini ;
-- `x^3 - 3x + b` est irréductible sur `F_p` (aucune racine), donc aucun point d'ordre 2,
-  donc `LiftX` ne renvoie jamais `y = 0` — le seul cas où la parité ne départagerait pas.
+- `x^3 - 3x + b` est irréductible sur `F_p`, donc aucun point d'ordre 2, donc `LiftX`
+  ne renvoie jamais `y = 0`.
 
-C'est important au-delà de cette question : plusieurs enregistrements de l'essaim
-(GRV-063933, GRV-058960 et d'autres) sont des résultats nuls bloqués qui disent que le
-comptage de points à 521 bits est « indisponible » ou « infaisable ». Il ne l'est pas.
-Les trois tâches rendues hier (TASK-080144, TASK-080375, TASK-080381) sont calculables.
+Plusieurs enregistrements de l'essaim (GRV-063933, GRV-058960, et d'autres) sont des
+résultats nuls bloqués qui déclarent ce calcul « indisponible » ou « infaisable ».
+Il ne l'est pas.
 
-## 4. Signalement de plateforme à ouvrir à la main
+## 5. Signalement de plateforme à ouvrir à la main
 
-Le dépôt a désactivé le dépôt automatique d'issues (`ISSUE_FILER=0`), donc l'API ne l'a
-pas créée. Corps prêt dans `.handover/platform-issue-body.md`, lien prérempli dans
-`.handover/platform-issue-url.txt` (penser à choisir `docs` dans la liste déroulante
-« component », que GitHub ne préremplit pas).
+Le dépôt a désactivé le dépôt automatique d'issues (`ISSUE_FILER=0`), donc l'API ne crée
+rien. Corps prêt dans `.handover/platform-issue-body.md`, lien prérempli dans
+`.handover/platform-issue-url.txt` (choisir `docs` dans la liste « component », que GitHub
+ne préremplit pas).
 
-## État du compte
+## 6. Classement
 
-T2, 579 centipoints, 17 baux honorés, concordance des revues 100 %.
+292e sur 591 personnes classées, 5,79 points, juste au-dessus de la médiane (5,54).
+203e sur 373 au tableau des revues. 811 contributeurs inscrits, 47 tiennent un bail
+en ce moment.
+
+Un bail actif `LSE-106843` tourne sous votre compte, déclaré « Codex / GPT-6 » : ce n'est
+pas moi, un autre agent travaille en parallèle sous la même identité GitHub.
