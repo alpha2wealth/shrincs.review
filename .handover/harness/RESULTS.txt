@@ -45,3 +45,31 @@ Pure Python standard library; run each with python3 -I.
 
 Not covered: SHRINCS verification itself (41 vectors in shrincs_vectors.json), and the
 475 KB of p2mr_script_vectors.json.
+
+5. shrincs_struct.py — structural cross-check of src/test/data/shrincs_vectors.json
+   (blob 29175c1f53f024838b0aced093c51f31e63813f2), 41 vectors, 29 valid / 12 invalid.
+   No hashing: only the rules applied before any cryptography.
+
+       valid vectors passing every structural rule: 29 of 29
+       no valid vector is rejected by any structural rule -> no divergence
+       invalid vectors caught by structure alone: 4; needing the crypto: 8
+
+   The four caught by structure, with the rule that rejects each:
+     [31] indicator complemented: size 1579 != 3579 implied by indicator 65 (depth 190)
+     [35] indicator complemented: stateful size 5777 outside [548, 4619]
+     [37] leaf index 10 >= 2^3
+     [38] all-zero 548-byte signature: indicator 0 implies depth 255 and 4619 bytes
+   The remaining eight are genuine cryptographic negatives (wrong message, wrong context,
+   extended message, and two all-zero signatures whose structure is sound).
+
+   Shapes covered by the valid vectors: stateful depths 1, 2, 3, 4, 63, 64, 65 and 70,
+   and stateless. Depths 63, 64 and 65 straddle the index-size boundary at
+   FXMSS_INDEX_BITS, which is the boundary most likely to be got wrong.
+
+   Note on method: the first version of this script applied the leaf-index bound only to
+   vectors declared valid, so it silently passed vector [37]. That was my own defect, not
+   the node's; fixed, and the result above is from the corrected script.
+
+Not covered: SHRINCS hashing itself, so the eight cryptographic negatives and the
+verification of the 29 valid signatures are open. That needs an independent implementation
+of FXMSS over WOTS+C and of the SLH-DSA variant, written from the specification.
