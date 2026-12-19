@@ -73,3 +73,43 @@ Not covered: SHRINCS verification itself (41 vectors in shrincs_vectors.json), a
 Not covered: SHRINCS hashing itself, so the eight cryptographic negatives and the
 verification of the 29 valid signatures are open. That needs an independent implementation
 of FXMSS over WOTS+C and of the SLH-DSA variant, written from the specification.
+
+6. p2mr_script.py — independent cross-check of src/test/data/p2mr_script_vectors.json
+   (blob 4e357b50574dc2e5c053ace195c1c0aa7d616b5c), 152 vectors with full serialized
+   transactions and prevouts. Parses the segwit transactions, walks the witness, and
+   applies every consensus rule that needs no cryptography.
+
+       accepted by the node and structurally sound here: 46 of 46, wrongly flagged: 0
+       rejected by the node: 38 of 106 reproduced from structure alone
+
+   By error class, as (reproduced / needs the cryptography):
+
+       19 /  0   Invalid signature size for the type of the public key
+        6 /  0   Witness program hash mismatch
+        3 /  0   Invalid Taproot control block size
+        1 /  0   The lowest bit of the first byte of a P2MR control block
+        5 /  4   Invalid Schnorr signature hash type
+        3 /  1   Push value size limit exceeded
+        1 /  6   Public key of a known type has the wrong size
+        0 / 17   Invalid P-521 Schnorr signature
+        0 / 16   Invalid SHRINCS signature
+        0 / 13   Invalid secp256k1 Schnorr signature of a P2MR hybrid key
+        0 /  8   Script evaluated without error but finished with a false stack
+        0 /  2   Empty public key in tapscript
+        0 /  1   OP_CHECKMULTISIG(VERIFY) is not available in tapscript
+
+   Four classes are reproduced completely. The 6 of 6 on "Witness program hash mismatch"
+   matters most: it means an independent TapLeaf, TapBranch and control-block path walk
+   agrees with the node on every vector, negative as well as positive, which together with
+   the Tripwire address reproduction settles the Merkle machinery.
+
+   Scope, stated honestly. The key and signature rules are applied only where the script
+   is exactly one data push followed by OP_CHECKSIG. The suite also contains multi-key
+   scripts, OP_SUCCESSx scripts and element-limit scripts; for those this harness checks
+   the witness layout, the control block and the root only. An undefined leaf version is
+   treated as spendable without running the script, which is what the specification says
+   and what the node does (vectors 140 and 141, leaf versions 0xc0 and 0xc6).
+
+   Method note: the first run flagged 9 vectors the node accepts. All nine were this
+   harness over-reaching, not node defects - OP_SUCCESSx scripts, multi-key scripts,
+   element-limit scripts and the two undefined leaf versions. Scoped and re-run clean.
