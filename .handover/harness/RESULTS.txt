@@ -1,0 +1,47 @@
+Independent cross-test harness for the P2MR cryptography of shrincsnet/bitcoin-dev
+Run 2026-12-19 00:40 UTC against PIN-R4-net-node, commit d8b78453361927175ce9c3c4465bd9294659f26a
+
+Written from doc/p2mr-pqc.md and src/script/interpreter.h's normative comment block only.
+No node, libsecp521r1 or reference-implementation code was read while writing the arithmetic.
+Pure Python standard library; run each with python3 -I.
+
+1. p521_schnorr.py  — P-521 Schnorr verifier (curve arithmetic, SHA-512 tagged hashes,
+   challenge tag "P521Schnorr/challenge", even-Y x-only lift, r<p and s<n range rules).
+
+   Against src/test/data/p521_schnorr_vectors.json (blob b7e2538f9e42af02f2ecfc4106abf69eb37e7239):
+       vectors: 64   agree: 64   DISAGREE: 0
+   34 valid and 30 invalid vectors, every verdict reproduced.
+
+2. hybrid_combiner.py — the sequential hybrid combiner and the leaf/root/address pipeline.
+
+   Against src/test/data/p2mr_hybrid_secp256k1_vectors.json (blob 8edc966210718e40727c6b632dbd650adea97970),
+   the four vectors with no expected error:
+       assertions: 34   FAILURES: 0
+   Each vector checked for: secp256k1_msg == sighash; p521_msg == sighash||secp256k1_sig;
+   shrincs_msg == sighash||secp256k1_sig||p521_sig; signature == k||e||s||hashtype;
+   leaf_hash == TapLeaf(leaf_version, leaf_script); merkle_root from the control block path;
+   script_pubkey == OP_2 <root>; and both the P-521 and the BIP 340 signature verified
+   against their stated messages with my own arithmetic.
+
+3. hybrid_negative.py — the four downgrade vectors.
+
+       independently confirmed rejections: 3 of 3 checkable
+   [4] PQC 0x07, P-521 signs the bare sighash: verifies over the bare message, fails over
+       message||secp256k1_sig. Rejected as required.
+   [6] ECC 98-byte key, same substitution: same result. Rejected as required.
+   [7] ECC 98-byte key signed with key_version 0: the BIP 340 part fails against the
+       sighash computed with key_version 0x06. Rejected as required.
+   [5] SHRINCS does not sign the secp256k1 signature: needs the whole SHRINCS scheme,
+       not verified here.
+
+   [4] and [6] are the crisp demonstration of the property the combiner exists for: a
+   signature of the weaker scheme that is not bound to the stronger ones does verify on
+   its own and does not verify in the chain, so replacing it would take the stronger keys.
+
+4. Tripwire, verified separately (see the coordination journal):
+   SHA512("P2MR/Tripwire/P-521" || 0x00) is the hard-coded key's last 64 bytes, is a valid
+   x-coordinate, i=0 is the first that works, and the whole TapLeaf/TapBranch/bech32m chain
+   reproduces tb1zd8qd9ha9sult899pgpjqd7lqwfnsjkta98djs533e084rcpuhhpqye7xhs exactly.
+
+Not covered: SHRINCS verification itself (41 vectors in shrincs_vectors.json), and the
+475 KB of p2mr_script_vectors.json.
